@@ -4638,6 +4638,8 @@ export interface AppEvent {
    * refuse in that case rather than sending a column PostgREST would reject.
    */
   attendees: string[];
+  /** External registration form URL, empty when the event has no link. */
+  registrationUrl?: string;
   coverUrl: string;
   createdAt: string;
 }
@@ -4657,6 +4659,8 @@ interface EventRow {
   members: string[] | null;
   /** Absent on deployments created before the column was added. */
   attendees?: string[] | null;
+  /** Absent on deployments before the external registration migration. */
+  registration_url?: string | null;
   cover_url: string | null;
   created_at: string | null;
 }
@@ -4733,6 +4737,7 @@ function eventFromRow(row: EventRow): AppEvent {
     organizers: toStringArray(row.organizers),
     members: toStringArray(row.members),
     attendees: toStringArray(row.attendees),
+    registrationUrl: row.registration_url ?? "",
     coverUrl: row.cover_url ?? "",
     createdAt: row.created_at ?? "",
   };
@@ -4740,12 +4745,25 @@ function eventFromRow(row: EventRow): AppEvent {
 
 let eventsTablePromise: Promise<boolean> | null = null;
 let eventsLocationPromise: Promise<boolean> | null = null;
+let eventsRegistrationUrlPromise: Promise<boolean> | null = null;
 
 async function hasEventsLocationColumn(): Promise<boolean> {
   if (!eventsLocationPromise) {
     eventsLocationPromise = hasColumn("events", "location");
   }
   return eventsLocationPromise;
+}
+
+const EVENTS_REGISTRATION_URL_MISSING =
+  'The "events" table has no "registration_url" column. Add it by running supabase/events-registration-link-migration.sql.';
+
+async function hasEventsRegistrationUrlColumn(): Promise<boolean> {
+  if (!eventsRegistrationUrlPromise) {
+    eventsRegistrationUrlPromise = hasColumn("events", "registration_url").catch(
+      () => false,
+    );
+  }
+  return eventsRegistrationUrlPromise;
 }
 
 /** Probed once: a missing table is the common case until the SQL is applied. */
@@ -4790,6 +4808,11 @@ export async function saveEvent(
 ): Promise<AppEvent> {
   if (!(await hasEventsTable())) throw new Error(EVENTS_MISSING);
   const hasLocation = await hasEventsLocationColumn();
+  const hasRegistrationUrl = await hasEventsRegistrationUrlColumn();
+  const registrationUrl = values.registrationUrl?.trim() ?? "";
+  if (registrationUrl && !hasRegistrationUrl) {
+    throw new Error(EVENTS_REGISTRATION_URL_MISSING);
+  }
   const payload: Record<string, unknown> = {
     title: values.title,
     type: values.type,
@@ -4805,6 +4828,9 @@ export async function saveEvent(
   };
   if (hasLocation) {
     payload.location = values.location || null;
+  }
+  if (hasRegistrationUrl && values.registrationUrl !== undefined) {
+    payload.registration_url = registrationUrl || null;
   }
 
   const query = id

@@ -495,6 +495,10 @@ const FRENCH: Record<string, string> = {
   "Location / Google Maps link": "Lieu / lien Google Maps",
   "https://maps.app.goo.gl/… or Room B-12":
     "https://maps.app.goo.gl/… ou Salle B-12",
+  "Registration link": "Lien d'inscription",
+  "Register via external link": "S'inscrire via le lien externe",
+  "Please enter a valid HTTP or HTTPS registration link.":
+    "Veuillez saisir un lien d'inscription HTTP ou HTTPS valide.",
   "Event type": "Type d'événement",
   "Keeping the existing type: {type}":
     "Conservation du type existant : {type}",

@@ -487,6 +487,7 @@ create table if not exists public.events (
   organizers uuid[] not null default '{}',
   members uuid[] not null default '{}',
   cover_url text,
+  registration_url text,
   is_deleted boolean not null default false,
   deleted_at timestamptz,
   created_at timestamptz not null default now()
@@ -536,6 +537,10 @@ alter table public.events
 -- write when absent. Mirrored by supabase/events-location-migration.sql.
 alter table public.events
   add column if not exists location text;
+
+-- Optional external registration form URL from the event creator.
+alter table public.events
+  add column if not exists registration_url text;
 
 -- ------------------------------------------ Storage: course media buckets ---
 -- Course media lives in Supabase Storage, not in the database, split by media

@@ -2,6 +2,7 @@ import {
   CalendarDays,
   CheckCircle2,
   Clock,
+  ExternalLink,
   Gift,
   Handshake,
   ImagePlus,
@@ -68,6 +69,7 @@ export default function EventDetailsModal({
   const rewards = event ? giftLabel(event.giftsAwards, t) : "";
   const location = event?.location?.trim() ?? "";
   const locationHref = asLink(location);
+  const registrationHref = asLink(event?.registrationUrl ?? "");
 
   return (
     <Dialog open={event !== null} onOpenChange={(open) => !open && onClose()}>
@@ -234,6 +236,20 @@ export default function EventDetailsModal({
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-2">
+                {registrationHref && (
+                  <Button
+                    render={
+                      <a
+                        href={registrationHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      />
+                    }
+                  >
+                    {t("Register via external link")}
+                    <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                )}
                 <Button variant="outline" onClick={onClose}>
                   {t("Close")}
                 </Button>

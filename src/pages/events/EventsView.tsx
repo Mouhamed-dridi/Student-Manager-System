@@ -21,6 +21,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useT } from "@/lib/i18n";
 import {
+  asLink,
   GIFT_OPTIONS,
   composeEventTime,
   formatDay,
@@ -110,6 +111,9 @@ export default function EventsView({
   const [startTime, setStartTime] = useState(initialTime.startTime);
   const [endTime, setEndTime] = useState(initialTime.endTime);
   const [location, setLocation] = useState(initialEvent?.location ?? "");
+  const [registrationUrl, setRegistrationUrl] = useState(
+    initialEvent?.registrationUrl ?? "",
+  );
   const [gifts, setGifts] = useState<string[]>(() =>
     splitGifts(initialEvent?.giftsAwards ?? ""),
   );
@@ -232,6 +236,11 @@ export default function EventsView({
       setError(t("The end time cannot be before the start time."));
       return;
     }
+    const trimmedRegistrationUrl = registrationUrl.trim();
+    if (trimmedRegistrationUrl && !asLink(trimmedRegistrationUrl)) {
+      setError(t("Please enter a valid HTTP or HTTPS registration link."));
+      return;
+    }
 
     setSaving(true);
     try {
@@ -248,6 +257,7 @@ export default function EventsView({
           endsOn: endDate,
           eventTime: composeEventTime(startTime, endTime, ""),
           location: location.trim(),
+          registrationUrl: trimmedRegistrationUrl,
           partners,
           giftsAwards: gifts.join(", "),
           organizers,
@@ -558,6 +568,21 @@ export default function EventsView({
 
                 </div>
               </details>
+              <label className="block cursor-text rounded-xl border border-zinc-200 bg-zinc-50 p-4 transition-colors focus-within:border-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:focus-within:border-zinc-400">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  {t("Registration link")}
+                </span>
+                <input
+                  type="url"
+                  value={registrationUrl}
+                  onChange={(event) => {
+                    setRegistrationUrl(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder="https://forms.gle/... ou lien du formulaire"
+                  className="mt-1 w-full bg-transparent text-sm text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-white dark:placeholder:text-zinc-600"
+                />
+              </label>
             </div>
 
             {/* ----------------------------------------------- right column */}

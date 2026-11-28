@@ -41,7 +41,12 @@ export function formatGift(value: string): string {
 
 /** A partner entry is a link; anything else is treated as plain text. */
 export function asLink(value: string): string | null {
-  return /^https?:\/\/\S+$/i.test(value) ? value : null;
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && url.hostname ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
