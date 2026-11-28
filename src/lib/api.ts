@@ -4934,6 +4934,14 @@ export async function uploadUniversityLogo(logo: Blob): Promise<string> {
 interface PlanningRow {
   id: string;
   teacher_id: string;
+  /**
+   * Optional hydrated teacher name. No migration ships it, but a database with
+   * a denormalized `teacher_name` / `instructor_name` / `professor_name`
+   * column must still surface it (`rows()` selects *).
+   */
+  teacher_name?: string | null;
+  instructor_name?: string | null;
+  professor_name?: string | null;
   date: string;
   course: string | null;
   topic: string | null;
@@ -4960,6 +4968,11 @@ function planningFromRow(row: PlanningRow): PlanningRecord {
   return {
     id: row.id,
     teacherId: row.teacher_id,
+    teacherName:
+      row.teacher_name?.trim() ||
+      row.instructor_name?.trim() ||
+      row.professor_name?.trim() ||
+      undefined,
     date: row.date,
     course: row.course ?? undefined,
     sessionType: isPlanningSessionType(row.session_type)
@@ -4986,6 +4999,97 @@ function planningFromRow(row: PlanningRow): PlanningRecord {
 
 export async function listPlanning(): Promise<PlanningRecord[]> {
   return (await rows<PlanningRow>("planning")).map(planningFromRow);
+}
+
+/**
+ * The teacher a class module is assigned to in `branch_materials`, used as the
+ * last resort for a planning row that has no teacher id. The branch is matched
+ * by FK, then by its mirrored training, then by the class label both portals
+ * display; the material must name the session's course. Only an answer every
+ * candidate agrees on is returned, so an ambiguous module never shows the
+ * wrong teacher.
+ */
+function materialTeacherForEntry(
+  entry: PlanningRecord,
+  branches: BranchRecord[],
+  materials: BranchMaterialRecord[],
+): string {
+  const course = entry.course?.trim() ?? "";
+  if (!course) return "";
+  const label = entry.className?.trim() ?? "";
+  const labelKey = normalizeCourseName(label);
+  const branch =
+    (entry.branchId
+      ? branches.find((candidate) => candidate.id === entry.branchId)
+      : undefined) ??
+    (entry.trainingId
+      ? branches.find(
+          (candidate) => candidate.trainingId === entry.trainingId,
+        )
+      : undefined) ??
+    (labelKey
+      ? branches.find(
+          (candidate) =>
+            classLabelsMatch(normalizeCourseName(candidate.name), labelKey) ||
+            subjectNamesMatch(candidate.name, label),
+        )
+      : undefined);
+  const candidates = (branch
+    ? materials.filter((material) => material.branchId === branch.id)
+    : materials
+  ).filter((material) => subjectNamesMatch(material.name, course));
+  const names = new Set(
+    candidates.map((material) => material.teacherName.trim()).filter(Boolean),
+  );
+  return names.size === 1 ? [...names][0] : "";
+}
+
+/**
+ * Display name of the teacher leading each planning row, keyed by planning row
+ * id. Rows that cannot be resolved are left out of the map, so callers render
+ * their own "Not assigned" label instead of a blank or a raw id.
+ *
+ * Legacy planning rows are not reliable in one direction only: some carry a
+ * hydrated name, most carry just `teacher_id`, and a few have neither because
+ * an older build wrote them without one. So the lookup degrades in that order —
+ * hydrated name, the `teachers` row behind `teacher_id`, then the teacher the
+ * class module is assigned to in `branch_materials`.
+ *
+ * The branches tables are optional schema: when they are missing the lookup
+ * simply stops after `teachers` and the row shows "Not assigned".
+ */
+export async function resolvePlanningTeacherNames(
+  entries: PlanningRecord[],
+): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  if (entries.length === 0) return names;
+
+  const teachers = await listTeachers().catch(() => [] as Teacher[]);
+  const teachersById = new Map(
+    teachers.map((teacher) => [teacher.id, teacher.fullName]),
+  );
+
+  const needsMaterials = entries.some((entry) => {
+    const hasName = Boolean(entry.teacherName?.trim());
+    return !hasName && !teachersById.get(entry.teacherId ?? "");
+  });
+  let branches: BranchRecord[] = [];
+  let materials: BranchMaterialRecord[] = [];
+  if (needsMaterials) {
+    [branches, materials] = await Promise.all([
+      listBranches().catch(() => [] as BranchRecord[]),
+      listBranchMaterials().catch(() => [] as BranchMaterialRecord[]),
+    ]);
+  }
+
+  for (const entry of entries) {
+    const name =
+      entry.teacherName?.trim() ||
+      teachersById.get(entry.teacherId ?? "") ||
+      materialTeacherForEntry(entry, branches, materials);
+    if (name) names.set(entry.id, name);
+  }
+  return names;
 }
 
 /**

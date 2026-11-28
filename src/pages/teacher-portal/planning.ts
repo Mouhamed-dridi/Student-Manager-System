@@ -335,6 +335,13 @@ export function isPlanningSessionType(
 export interface PlanningRecord {
   id: string;
   teacherId: string;
+  /**
+   * Teacher name hydrated on the row itself, when the database carries one
+   * (`teacher_name` / `instructor_name` / `professor_name`). Optional: the
+   * student schedule resolves the name from `teacherId` or, failing that, from
+   * the class's `branch_materials` assignment.
+   */
+  teacherName?: string;
   date: string; // yyyy-mm-dd
   course?: string;
   sessionType: PlanningSessionType;

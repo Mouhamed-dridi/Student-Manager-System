@@ -25,6 +25,7 @@ import {
   errorMessage,
   listExamsForStudent,
   listPlanningForClass,
+  resolvePlanningTeacherNames,
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -35,8 +36,12 @@ import type {
   PlanningRecord,
 } from "@/pages/teacher-portal/planning";
 import {
+  isOnlineSessionType,
+  ONLINE_SESSION_LOCATION,
+  parseSessionTime,
   planningCategoryFor,
   planningCategoryKey,
+  planningSessionTypeKey,
 } from "@/pages/teacher-portal/planning";
 import { loadCurrentStudent } from "./currentStudent";
 import {
@@ -91,21 +96,72 @@ function PlanningCategoryPill({ category }: { category: PlanningCategory }) {
   );
 }
 
+/** "08:00 - 10:00" → "08:00 – 10:00"; a lone clock value is kept as-is. */
+function sessionTimeRange(value?: string): string {
+  const { start, end } = parseSessionTime(value);
+  if (start && end) return `${start} – ${end}`;
+  return start || "";
+}
+
+/** One labelled row of the session metadata block. */
+function DetailField({
+  label,
+  value,
+  className,
+}: {
+  label: string;
+  value: string;
+  className?: string;
+}) {
+  return (
+    <div className={cn("min-w-0", className)}>
+      <dt className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
+        {label}
+      </dt>
+      <dd className="mt-1 text-sm leading-snug break-words text-zinc-900 dark:text-zinc-100">
+        {value}
+      </dd>
+    </div>
+  );
+}
+
 /**
  * Read-only session sheet opened from an agenda card. It deliberately has no
  * edit/delete action: the student portal never mutates planning rows.
  */
 function SessionDetailDialog({
   session,
+  teacherName,
   onClose,
 }: {
   session: PlanningRecord | null;
+  /** Resolved by the page; empty when no teacher could be identified. */
+  teacherName?: string;
   onClose: () => void;
 }) {
   const { t, language } = useI18n();
   const locale = language === "fr" ? "fr-FR" : "en-US";
   if (!session) return null;
   const category = planningCategoryFor(session.sessionType);
+  // An exam's "subject" is its matière, with the custom kind ("Rattrapage")
+  // as a fallback; a PFE entry is best described by its milestone type.
+  const typeLabel =
+    session.customSessionType?.trim() ||
+    t(planningSessionTypeKey(session.sessionType));
+  const courseLabel =
+    category === "exam" ? t("Subject") : category === "pfe" ? t("Type") : t("Course");
+  const courseValue =
+    (category === "pfe"
+      ? typeLabel
+      : session.course?.trim() || (category === "exam" ? typeLabel : "")) ||
+    t("Not specified");
+  const online =
+    isOnlineSessionType(session.sessionType) ||
+    session.roomName === ONLINE_SESSION_LOCATION;
+  const roomValue = online
+    ? `${t("Online")}${session.meetingUrl ? " · Teams" : ""}`
+    : session.roomName?.trim() || t("Not specified");
+  const timeValue = sessionTimeRange(session.sessionTime) || t("Not specified");
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -119,51 +175,67 @@ function SessionDetailDialog({
             />
           </div>
           <DialogTitle className="mt-1 text-lg leading-snug break-words">
-            {session.course || t("Logged session")}
+            {session.course || typeLabel}
           </DialogTitle>
           <DialogDescription>
             {formatLongDate(storedDateKey(session.date), locale)}
-            {session.sessionTime ? ` · ${session.sessionTime}` : ""}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <PlanningLocationBadge
-              room={session.roomName}
-              sessionType={session.sessionType}
-              monochrome
+        <div className="grid gap-4">
+          <dl className="grid gap-x-4 gap-y-3 rounded-xl border border-zinc-200 p-3.5 sm:grid-cols-2 dark:border-zinc-800">
+            <DetailField
+              label={t("Class")}
+              value={session.className?.trim() || t("Not specified")}
+              className="sm:col-span-2"
             />
-            {session.className ? (
-              <span className="inline-flex min-w-0 items-center rounded-full border border-zinc-300 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-600 dark:border-zinc-700 dark:text-zinc-400">
-                <span className="truncate">{session.className}</span>
-              </span>
-            ) : null}
-            <PlanningMeetingLink url={session.meetingUrl} monochrome />
-          </div>
+            <DetailField
+              label={courseLabel}
+              value={courseValue}
+              className="sm:col-span-2"
+            />
+            <DetailField
+              label={t("Teacher")}
+              value={teacherName?.trim() || t("Not assigned")}
+              className="sm:col-span-2"
+            />
+            <DetailField label={t("Room")} value={roomValue} />
+            <DetailField label={t("Time")} value={timeValue} />
+          </dl>
+
+          {session.meetingUrl || session.materialUrl ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {session.meetingUrl ? (
+                <PlanningMeetingLink
+                  url={session.meetingUrl}
+                  monochrome
+                  className="rounded-lg px-2.5 py-1.5 text-xs"
+                />
+              ) : null}
+              {session.materialUrl ? (
+                <a
+                  href={session.materialUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                >
+                  <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {session.materialName || t("Lesson material")}
+                  </span>
+                </a>
+              ) : null}
+            </div>
+          ) : null}
 
           <div>
             <p className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
               {t("Description")}
             </p>
-            <p className="mt-1 text-sm break-words whitespace-pre-wrap text-zinc-700 dark:text-zinc-300">
+            <p className="mt-1.5 text-sm leading-relaxed break-words whitespace-pre-wrap text-zinc-700 dark:text-zinc-300">
               {session.content || t("No description provided.")}
             </p>
           </div>
-
-          {session.materialUrl ? (
-            <a
-              href={session.materialUrl}
-              target="_blank"
-              rel="noreferrer noopener"
-              className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"
-            >
-              <Paperclip className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">
-                {session.materialName || t("Lesson material")}
-              </span>
-            </a>
-          ) : null}
         </div>
 
         <DialogFooter>
@@ -194,6 +266,10 @@ export default function StudentPlanningPage() {
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<PlanningFilter>("all");
   const [detail, setDetail] = useState<PlanningRecord | null>(null);
+  /** planning row id -> teacher display name. */
+  const [teacherNames, setTeacherNames] = useState<Map<string, string>>(
+    () => new Map(),
+  );
 
   // Promise chain (not async/await) to match MyAttendancePage: every setState
   // lands in a callback, so it never runs synchronously inside the effect.
@@ -205,6 +281,7 @@ export default function StudentPlanningPage() {
         if (!record) {
           setPlanning([]);
           setExams([]);
+          setTeacherNames(new Map());
           return;
         }
         const classLabel = classNameFor(record.program, record.training);
@@ -221,6 +298,13 @@ export default function StudentPlanningPage() {
         if (schedule.status === "rejected") throw schedule.reason;
         setPlanning(schedule.value);
         setExams(classExams.status === "fulfilled" ? classExams.value : []);
+        // The teacher label is a detail of the schedule, never its condition:
+        // a failing lookup leaves the dialog on "Not assigned".
+        setTeacherNames(
+          await resolvePlanningTeacherNames(schedule.value).catch(
+            () => new Map<string, string>(),
+          ),
+        );
       })
       .catch((err) => setError(errorMessage(err)))
       .finally(() => setLoading(false));
@@ -522,7 +606,11 @@ export default function StudentPlanningPage() {
         </>
       )}
 
-      <SessionDetailDialog session={detail} onClose={() => setDetail(null)} />
+      <SessionDetailDialog
+        session={detail}
+        teacherName={detail ? teacherNames.get(detail.id) : undefined}
+        onClose={() => setDetail(null)}
+      />
     </div>
   );
 }
