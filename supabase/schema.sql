@@ -400,6 +400,12 @@ alter table if exists public.courses
 alter table if exists public.courses
   add column if not exists materials jsonb;
 
+-- Exact branch_materials row the course is filed under. The student Cours filter
+-- groups by this clean reference instead of guessing from titles or attachment
+-- payloads (see supabase/courses-material-id-migration.sql for the FK).
+alter table if exists public.courses
+  add column if not exists material_id uuid;
+
 -- Coursera-style course detail metadata, all optional so existing course rows
 -- stay valid. NOTE: these names and types match the columns already deployed in
 -- the Supabase project — `level`, `format` and `duration` hold short display

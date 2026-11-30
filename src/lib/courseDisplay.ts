@@ -63,7 +63,33 @@ const SUBJECT_ALIASES: Record<string, string> = {
   english: "anglais",
   francais: "francais",
   french: "francais",
+  arabe: "arabe",
+  arabic: "arabe",
+  // Branch curricula are usually French while teachers type the matière in
+  // English ("Web Development" for "Développement Web").
+  development: "developpement",
+  developpement: "developpement",
+  accounting: "comptabilite",
+  comptabilite: "comptabilite",
+  logistics: "logistique",
+  logistique: "logistique",
+  warehouse: "entrepot",
+  entrepot: "entrepot",
 };
+
+/**
+ * Multi-word disciplines do not fold token by token ("web development" vs
+ * "développement web" share no token order). These phrases are rewritten before
+ * the token pass, so the order no longer matters.
+ */
+const SUBJECT_PHRASES: [RegExp, string][] = [
+  [/\bweb development\b/g, "developpement web"],
+  [/\bdeveloppement web\b/g, "developpement web"],
+  [/\bcyber security\b/g, "cybersecurite"],
+  [/\bcybersecurity\b/g, "cybersecurite"],
+  [/\bnetwork security\b/g, "reseaux cybersecurite"],
+  [/\bnetworking\b/g, "reseaux"],
+];
 
 /**
  * Normalized, alias-folded key for a subject name. Used to deduplicate the
@@ -72,6 +98,22 @@ const SUBJECT_ALIASES: Record<string, string> = {
  */
 export function subjectAliasKey(value: string | null | undefined): string {
   return normalizeCourseName(value)
+    .split(" ")
+    .map((token) => SUBJECT_ALIASES[token] ?? token)
+    .join(" ");
+}
+
+/**
+ * Phrase-aware key used to compare a course's matière with a branch material.
+ * Rewrites known bilingual phrases first ("Web Development (React & Node.js)"
+ * → "developpement web react node js"), then applies the token aliases.
+ */
+function subjectPhraseKey(value: string | null | undefined): string {
+  let text = normalizeCourseName(value);
+  for (const [pattern, replacement] of SUBJECT_PHRASES) {
+    text = text.replace(pattern, replacement);
+  }
+  return text
     .split(" ")
     .map((token) => SUBJECT_ALIASES[token] ?? token)
     .join(" ");
@@ -107,25 +149,87 @@ export function subjectNamesMatch(
  * genuinely different classes look identical.
  */
 export function materialAliasKey(value: string | null | undefined): string {
-  return subjectAliasKey(value)
+  return subjectPhraseKey(value)
     .split(" ")
     .map((token) => (token === "sap" || token === "erp" ? "erp" : token))
     .join(" ");
 }
 
-/** Whether two branch materials / subjects are the same matière to schedule. */
+/** Whole-word token set, used for order-insensitive discipline matching. */
+function subjectTokens(key: string): Set<string> {
+  return new Set(key.split(" ").filter(Boolean));
+}
+
+/**
+ * Whether two branch materials / subjects are the same matière to schedule.
+ *
+ * Equality after alias folding is the common case. Token containment then
+ * handles two real-world spellings that plain equality misses:
+ * "Développement Web" vs "Web Development (React & Node.js)" (after phrase
+ * folding) and "Réseaux & Cybersécurité" vs "Cybersecurity Networking". Every
+ * token of the shorter side must appear in the longer one, and the shorter side
+ * must have at least two tokens, so a one-word matière cannot swallow every
+ * course that happens to mention it.
+ */
 export function materialNamesMatch(
   a: string | null | undefined,
   b: string | null | undefined,
 ): boolean {
-  if (materialAliasKey(a) === materialAliasKey(b)) {
-    return materialAliasKey(a) !== "";
+  const left = materialAliasKey(a);
+  const right = materialAliasKey(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const leftTokens = subjectTokens(left);
+  const rightTokens = subjectTokens(right);
+  const [smaller, larger] =
+    leftTokens.size <= rightTokens.size
+      ? [leftTokens, rightTokens]
+      : [rightTokens, leftTokens];
+  if (smaller.size >= 2 && [...smaller].every((token) => larger.has(token))) {
+    return true;
   }
   return subjectNamesMatch(a, b);
 }
 
-/** `published_at` timestamp rendered as "Added Sep 25, 2026". */
-export function formatPublished(published: string): string {
+/**
+ * Clean display label for a curriculum material / subject.
+ *
+ * Old rows stored attachment payloads as a JSON string in a text-ish column, so
+ * a naive `.trim()` put `[{"name":"Cisco NetAcad…"}]` straight into the student
+ * MATIÈRES dropdown. A JSON array/object is parsed and its first usable
+ * `name`/`title`/`subject` is returned; anything unparseable is dropped (empty
+ * string) rather than rendered. Plain strings are returned trimmed.
+ */
+export function cleanMaterialLabel(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (!text) return "";
+  if (!text.startsWith("[") && !text.startsWith("{")) return text;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    for (const entry of entries) {
+      if (typeof entry === "string") {
+        const nested = cleanMaterialLabel(entry);
+        if (nested) return nested;
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry as Record<string, unknown>;
+      for (const key of ["name", "title", "subject", "material", "label"]) {
+        const candidate = record[key];
+        if (typeof candidate === "string" && candidate.trim()) {
+          return candidate.trim();
+        }
+      }
+    }
+  } catch {
+    // Not JSON after all — an unparseable payload is never a usable label.
+  }
+  return "";
+}
+
+/** `published_at` timestamp rendered as "Added Sep 25, 2026". */export function formatPublished(published: string): string {
   return new Date(published).toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",

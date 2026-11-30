@@ -1,5 +1,9 @@
 import { listTeacherCourses } from "@/lib/api";
-import { subjectNamesMatch } from "@/lib/courseDisplay";
+import {
+  cleanMaterialLabel,
+  materialNamesMatch,
+  subjectNamesMatch,
+} from "@/lib/courseDisplay";
 
 export const PROGRAMS = ["BTP", "BTS", "CAP"] as const;
 
@@ -108,6 +112,8 @@ export interface TeacherCourseRecord extends CourseDetails {
   teacherId: string;
   /** Material (matière) the course is taught under, e.g. "ERP Consulting". */
   subject?: string;
+  /** Exact `branch_materials` row the course is filed under (optional schema). */
+  materialId?: string;
   program: string;
   training: string;
   programId?: string;
@@ -126,6 +132,8 @@ export interface ScheduledCourseView extends ScheduledCourse, CourseDetails {
   teacherId?: string;
   /** Material (matière) the course is taught under, e.g. "ERP Consulting". */
   subject?: string;
+  /** Exact `branch_materials` row the course is filed under (optional schema). */
+  materialId?: string;
   program?: string;
   training?: string;
   programId?: string;
@@ -231,13 +239,13 @@ export async function loadScheduledCourses(
       courseInClass(c, program, training, assignment) ||
       (c.teacherId !== "" && classTeacherIds.has(c.teacherId)) ||
       classMaterials.some((material) =>
-        subjectNamesMatch(c.subject ?? "", material),
+        materialNamesMatch(cleanMaterialLabel(c.subject), material),
       ) ||
       (courseSharesProgram(c, program) &&
         scheduledSubjects.some(
           (subject) =>
-            subjectNamesMatch(c.name, subject) ||
-            subjectNamesMatch(c.subject ?? "", subject),
+            materialNamesMatch(c.name, subject) ||
+            materialNamesMatch(cleanMaterialLabel(c.subject), subject),
         )),
   ) as ScheduledCourseView[];
   return [...seeded, ...added];

@@ -2728,6 +2728,8 @@ interface CourseRow {
   title: string;
   /** Material (matière) the course is taught under. Optional schema. */
   subject: string | null;
+  /** Exact branch_materials row (supabase/courses-material-id-migration.sql). */
+  material_id?: string | null;
   description: string | null;
   program_id: string | null;
   training_id: string | null;
@@ -2806,6 +2808,7 @@ function courseFromRow(row: CourseRow): TeacherCourseRecord {
     id: row.id,
     teacherId: row.teacher_id ?? "",
     subject: row.subject ?? undefined,
+    materialId: row.material_id ?? undefined,
     program: row.programs?.code ?? "",
     training: row.trainings?.name ?? "",
     programId: row.program_id ?? undefined,
@@ -2987,6 +2990,20 @@ async function hasCourseSubjectColumn(): Promise<boolean> {
   return courseSubjectColumnPromise;
 }
 
+// `courses.material_id` (supabase/courses-material-id-migration.sql) is the
+// clean reference to a branch_materials row. Optional schema: without the
+// column the `subject` snapshot still links the course, so the save proceeds.
+let courseMaterialIdColumnPromise: Promise<boolean> | null = null;
+
+async function hasCourseMaterialIdColumn(): Promise<boolean> {
+  if (!courseMaterialIdColumnPromise) {
+    courseMaterialIdColumnPromise = hasColumn("courses", "material_id").catch(
+      () => false,
+    );
+  }
+  return courseMaterialIdColumnPromise;
+}
+
 // ------------------------------------------------- course detail capabilities
 //
 // Retired: the courses metadata columns (subtitle, level, duration, format,
@@ -3025,22 +3042,29 @@ export async function listTeacherCourses(
 export async function saveTeacherCourse(
   record: TeacherCourseRecord,
 ): Promise<void> {
-  // A class lookup is best-effort: if it is slow or fails, the course is still
-  // saved with NULL program_id/training_id instead of the page hanging on a
-  // lookup before the insert is even attempted.
+  // A class lookup is best-effort: if it is slow or fails, the save still
+  // attempts to resolve the pair from the record's ids/names. The result is
+  // validated below — a course row without program_id/training_id is listed for
+  // its teacher but never reaches the student portal.
   let programId = "";
   let trainingId = "";
   try {
     ({ programId, trainingId } = await courseTargetIds(record));
   } catch {
-    // Only a UUID or NULL may reach Postgres.
+    // Only a UUID or NULL may reach Postgres; the guard below reports the
+    // actionable error instead of writing a half-scoped row.
+  }
+  if (!isUuid(programId) || !isUuid(trainingId)) {
+    throw new Error(
+      "A course must belong to a program and a training. Select both before saving. / Un cours doit appartenir à un programme et à une formation. Sélectionnez les deux avant d'enregistrer.",
+    );
   }
   const payload: Record<string, unknown> = {
     id: record.id,
     title: record.name,
     description: record.description ?? null,
-    program_id: isUuid(programId) ? programId : null,
-    training_id: isUuid(trainingId) ? trainingId : null,
+    program_id: programId,
+    training_id: trainingId,
     teacher_id: record.teacherId,
     thumbnail_url: record.thumbnail ?? null,
     published_at: record.published ?? null,
@@ -3066,6 +3090,15 @@ export async function saveTeacherCourse(
     );
   }
   if (hasSubjectColumn) payload.subject = subject || null;
+  // `material_id` is the clean curriculum reference the student filter groups
+  // by. It is an optional column: the `subject` snapshot above still links the
+  // course when the migration has not run, so a save never fails over it.
+  const materialId = isUuid(record.materialId ?? "")
+    ? (record.materialId ?? "").trim()
+    : "";
+  if (await hasCourseMaterialIdColumn()) {
+    payload.material_id = materialId || null;
+  }
   // Course-detail metadata maps straight onto its columns. All six are part of
   // the schema, so they are always written; an emptied field is written as null
   // so clearing the input actually clears the stored value.

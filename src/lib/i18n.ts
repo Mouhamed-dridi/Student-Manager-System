@@ -874,6 +874,8 @@ const FRENCH: Record<string, string> = {
   "Show all subjects": "Afficher toutes les matières",
   "No courses available for this subject":
     "Aucun cours disponible pour cette matière",
+  "Load more courses": "Charger plus de cours",
+  "{shown} of {total} courses": "{shown} sur {total} cours",
   "Try selecting a different subject or view all subjects.":
     "Essayez une autre matière ou affichez toutes les matières.",
   "No course materials have been uploaded for your scheduled subjects yet.":
@@ -902,6 +904,30 @@ const FRENCH: Record<string, string> = {
     "Essayez un autre support ou affichez tous les cours.",
   "Nothing has been planned for your program and training so far. Please check back later.":
     "Rien n'a encore été planifié pour votre programme et votre formation. Revenez plus tard.",
+
+  // ------------------------------------------------------- teacher courses
+  "Program and training are required so students in the selected training can see this course.":
+    "Le programme et la formation sont obligatoires pour que les étudiants de la formation sélectionnée voient ce cours.",
+  "Select a program first": "Sélectionnez d'abord un programme",
+  "No programs are available yet. Ask the administration to create one before adding a course.":
+    "Aucun programme n'est encore disponible. Demandez à l'administration d'en créer un avant d'ajouter un cours.",
+  "No trainings are available for this program yet.":
+    "Aucune formation n'est encore disponible pour ce programme.",
+  "Pre-filled from your profile. You can change the program and training.":
+    "Pré-rempli depuis votre profil. Vous pouvez modifier le programme et la formation.",
+  "Your profile has no assigned class yet. Pick the program and training this course belongs to.":
+    "Votre profil n'a pas encore de classe assignée. Choisissez le programme et la formation auxquels ce cours appartient.",
+  "Please enter a course title.": "Veuillez saisir un titre de cours.",
+  "Select a program before saving this course.":
+    "Sélectionnez un programme avant d'enregistrer ce cours.",
+  "Select a training before saving this course.":
+    "Sélectionnez une formation avant d'enregistrer ce cours.",
+  "Select a material before saving this course.":
+    "Sélectionnez une matière avant d'enregistrer ce cours.",
+  "Students see this course under the selected material of their class.":
+    "Les étudiants voient ce cours sous la matière sélectionnée de leur classe.",
+  "No material was found for this training yet. Ask the administration to add it under Materials before linking courses.":
+    "Aucune matière n'a encore été trouvée pour cette formation. Demandez à l'administration de l'ajouter dans Matières avant de lier des cours.",
 
   // ------------------------------------------------------- student planning
   "Weekly schedule": "Emploi du temps hebdomadaire",

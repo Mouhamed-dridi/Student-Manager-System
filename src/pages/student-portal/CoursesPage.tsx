@@ -15,9 +15,11 @@ import {
 } from "@/lib/api";
 import type { BranchMaterialRecord } from "@/lib/api";
 import {
+  cleanMaterialLabel,
   courseKey,
+  materialAliasKey,
+  materialNamesMatch,
   normalizeCourseName,
-  subjectAliasKey,
   subjectNamesMatch,
 } from "@/lib/courseDisplay";
 import { loadScheduledCourses } from "@/lib/trainings";
@@ -37,89 +39,30 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Filter } from "lucide-react";
 
+// One page of course cards. 100+ courses stay fast because only this many are
+// mounted at once; "Load more" appends the next page.
+const COURSE_PAGE_SIZE = 12;
+
 /**
- * The dropdown's matière list: every material assigned to the student's branch
- * merged with the distinct subjects planned for their class/training. The
- * branch catalog is authoritative, but planning-only modules (a language
- * shared with another specialization, for instance) must still be offered.
- * The two lists are deduplicated with `subjectAliasKey`, so "Anglais" and
- * "English" (or "Français" and "French") are one option, not two. Planning can
- * carry course titles, which must never become matière options.
+ * One option of the MATIÈRES filter: a curriculum material of the student's
+ * branch. The dropdown is built exclusively from `branch_materials` — never
+ * from course titles, JSON attachment payloads or planning text — so it stays
+ * at the ~6–8 subjects of the class no matter how many courses exist.
  */
-function classMaterialCatalog(
-  materials: BranchMaterialRecord[],
-  plannedSubjects: string[],
-): string[] {
-  const seen = new Map<string, string>();
-  const add = (name: string) => {
-    const label = name.trim();
-    const key = subjectAliasKey(label);
-    if (!key || seen.has(key)) return;
-    seen.set(key, label);
-  };
-  for (const material of materials) add(material.name);
-  for (const subject of plannedSubjects) add(subject);
-  return [...seen.values()];
+interface CatalogMaterial {
+  /** Alias-folded key used as the filter value and for counting. */
+  key: string;
+  id: string;
+  name: string;
+  teacherId: string | null;
 }
 
 /**
- * The materials (matières) a course belongs to, or an empty list when it
- * cannot be tied to the student's class. A course matches through any of the
- * signals the data model offers: its `subject` tag, a file in its `materials`
- * list, or its teacher being the one assigned a material of this branch. They
- * are combined (never first-match-wins) because a teacher can hold several
- * materials and a course may be tagged one way while the branch uses another.
- * A title match is only a last resort so a course title cannot masquerade as a
- * matière when every other signal is missing.
- */
-function courseMaterials(
-  course: ScheduledCourseView,
-  materials: BranchMaterialRecord[],
-  plannedSubjects: string[],
-): string[] {
-  const classMaterials = classMaterialCatalog(materials, plannedSubjects);
-  const found = new Set<string>();
-  const add = (name: string) => {
-    const trimmed = name.trim();
-    if (trimmed) found.add(trimmed);
-  };
-  const explicit = course.subject?.trim();
-  if (explicit) {
-    // No class catalog could be read (optional branches schema): trust the
-    // course's own tag rather than hiding the row.
-    if (classMaterials.length === 0) return [explicit];
-    for (const name of classMaterials) {
-      if (subjectNamesMatch(name, explicit)) add(name);
-    }
-  }
-  for (const file of course.materials ?? []) {
-    for (const name of classMaterials) {
-      if (subjectNamesMatch(name, file.name)) add(name);
-    }
-  }
-  if (course.teacherId) {
-    for (const material of materials) {
-      if (material.teacherId !== course.teacherId) continue;
-      // Prefer the catalog label so an alias pair ("Anglais"/"English") does
-      // not put both spellings on the same course.
-      const label =
-        classMaterials.find((name) => subjectNamesMatch(name, material.name)) ??
-        material.name;
-      add(label);
-    }
-  }
-  if (found.size === 0) {
-    for (const name of classMaterials) {
-      if (subjectNamesMatch(course.name, name)) add(name);
-    }
-  }
-  return [...found];
-}
-
-/**
- * The branch that mirrors the student's class and its material catalog. The
- * catalog is loaded BEFORE the courses so the class filter can already keep a
- * course whose teacher is assigned one of these materials.
+ * The branch(es) that mirror the student's class and their material catalog.
+ * The catalog is loaded BEFORE the courses so the class filter can already keep
+ * a course whose teacher is assigned one of these materials. A training can be
+ * mirrored by more than one branch row (CAP/BTP/BTS levels), so every match is
+ * merged; the dropdown dedupes the materials afterwards.
  */
 async function loadClassMaterials(
   record: Student,
@@ -129,7 +72,7 @@ async function loadClassMaterials(
   // A missing FK must not stop the lookup: the normalized training name is
   // the fallback for legacy records.
   const wantedTraining = normalizeCourseName(record.training);
-  const branch = branches.find(
+  const matching = branches.filter(
     (b) =>
       (record.trainingId && b.trainingId === record.trainingId) ||
       (wantedTraining &&
@@ -137,7 +80,15 @@ async function loadClassMaterials(
         subjectNamesMatch(b.name, record.training) &&
         (!record.programId || !b.programId || b.programId === record.programId)),
   );
-  return branch ? listBranchMaterials(branch.id) : [];
+  if (matching.length === 0) return [];
+  const lists = await Promise.all(
+    matching.map((branch) =>
+      listBranchMaterials(branch.id).catch(
+        () => [] as BranchMaterialRecord[],
+      ),
+    ),
+  );
+  return lists.flat();
 }
 
 export default function CoursesPage() {
@@ -191,7 +142,9 @@ export default function CoursesPage() {
             programId: record.programId,
             trainingId: record.trainingId,
             scheduledSubjects: resolvedSubjects.planned,
-            classMaterials: mats.map((material) => material.name),
+            classMaterials: mats
+              .map((material) => cleanMaterialLabel(material.name))
+              .filter(Boolean),
             classTeacherIds: mats
               .map((material) => material.teacherId)
               .filter((id): id is string => Boolean(id)),
@@ -266,56 +219,85 @@ export default function CoursesPage() {
     return map;
   }, [materials]);
 
-  // Courses that resolve to at least one material of this class. Everything
-  // else is dropped: the student only sees courses taught under their own
-  // matérias.
-  const linkedCourses = useMemo(() => {
-    if (!courses) return null;
-    return courses.flatMap((course) => {
-      const linked = courseMaterials(course, materials, plannedSubjects);
-      return linked.length > 0 ? [{ course, materials: linked }] : [];
-    });
-  }, [courses, materials, plannedSubjects]);
-
-  // The selectable matières are the class's material catalog; the planification
-  // subjects are only a fallback when that catalog is unavailable — never
-  // course titles. Built before courses load so the dropdown is never hidden on
-  // an empty page.
-  const subjectOptions = useMemo(() => {
-    const seen = new Map<string, { value: string; label: string }>();
-    const addSubject = (name: string | undefined) => {
-      const value = normalizeCourseName(name);
-      if (!value || seen.has(value)) return;
-      seen.set(value, { value, label: (name ?? "").trim() });
-    };
-    for (const name of classMaterialCatalog(materials, plannedSubjects)) {
-      addSubject(name);
+  // The MATIÈRES dropdown is the student's branch curriculum, nothing else:
+  // deduplicated by alias-folded key ("Arabe" vs "Arabic" is one option) and
+  // sanitized so a legacy JSON payload can never become a label. Planning text
+  // and course titles are deliberately excluded.
+  const catalog = useMemo<CatalogMaterial[]>(() => {
+    const seen = new Map<string, CatalogMaterial>();
+    for (const material of materials) {
+      const name = cleanMaterialLabel(material.name);
+      const key = materialAliasKey(name);
+      if (!key || seen.has(key)) continue;
+      seen.set(key, {
+        key,
+        id: material.id,
+        name,
+        teacherId: material.teacherId,
+      });
     }
-    const linked = linkedCourses ?? [];
-    const options = [...seen.values()]
-      .map((option) => ({
-        ...option,
-        count: linked.filter((entry) =>
-          entry.materials.some((material) =>
-            subjectNamesMatch(material, option.value),
-          ),
+    return [...seen.values()];
+  }, [materials]);
+
+  // Map each loaded course to the catalog materials it belongs to. The clean
+  // `material_id` reference is authoritative; a legacy row falls back to its
+  // subject snapshot, then to the teacher assigned to the material. Course
+  // titles and attachment blobs are never used to attribute a course.
+  const courseSubjects = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const course of courses ?? []) {
+      const keys = new Set<string>();
+      // A legacy row stored the attachment payload in `subject`; sanitize it so
+      // the raw JSON neither renders nor breaks the name comparison.
+      const subject = cleanMaterialLabel(course.subject);
+      for (const material of catalog) {
+        const byId = Boolean(
+          course.materialId && course.materialId === material.id,
+        );
+        const bySubject =
+          Boolean(subject) && materialNamesMatch(subject, material.name);
+        const byTeacher =
+          !course.materialId &&
+          !subject &&
+          Boolean(
+            course.teacherId &&
+              material.teacherId &&
+              course.teacherId === material.teacherId,
+          );
+        if (byId || bySubject || byTeacher) keys.add(material.key);
+      }
+      map.set(courseKey(course), keys);
+    }
+    return map;
+  }, [courses, catalog]);
+
+  // Counts group the student's courses by their clean material reference, so
+  // "Développement Web" shows its real number of courses instead of 0.
+  const subjectOptions = useMemo(() => {
+    const all = courses ?? [];
+    const options = catalog
+      .map((material) => ({
+        value: material.key,
+        label: material.name,
+        count: all.filter((course) =>
+          courseSubjects.get(courseKey(course))?.has(material.key),
         ).length,
       }))
       .sort((a, b) => a.label.localeCompare(b.label));
     return [
-      { value: "all", label: t("All subjects"), count: linked.length },
+      { value: "all", label: t("All subjects"), count: all.length },
       ...options,
     ];
-  }, [materials, plannedSubjects, linkedCourses, t]);
+  }, [catalog, courseSubjects, courses, t]);
 
   const selectItems = useMemo(
     () => subjectOptions.map(({ value, label }) => ({ value, label })),
     [subjectOptions],
   );
 
-  // A matière that disappears (material deleted, session dropped, class
-  // changed) must not leave the grid stuck on an empty filter. Derived during
-  // render rather than written back to state from an effect.
+  // A matière that disappears (material deleted, class changed) must not leave
+  // the grid stuck on an empty filter. Derived during render rather than
+  // written back to state from an effect.
   const activeSubject = subjectOptions.some(
     (option) => option.value === subject,
   )
@@ -323,18 +305,31 @@ export default function CoursesPage() {
     : "all";
 
   const filteredCourses = useMemo(() => {
-    if (!linkedCourses) return null;
-    if (activeSubject === "all") {
-      return linkedCourses.map((entry) => entry.course);
-    }
-    return linkedCourses
-      .filter((entry) =>
-        entry.materials.some((material) =>
-          subjectNamesMatch(material, activeSubject),
-        ),
-      )
-      .map((entry) => entry.course);
-  }, [linkedCourses, activeSubject]);
+    if (!courses) return null;
+    if (activeSubject === "all") return courses;
+    return courses.filter((course) =>
+      courseSubjects.get(courseKey(course))?.has(activeSubject),
+    );
+  }, [courses, courseSubjects, activeSubject]);
+
+  // The grid stays fast with 100+ courses: only one page of cards is mounted at
+  // a time and "Load more" appends the next page. The page size is keyed by the
+  // active filter, so switching matière resets to the first page without an
+  // effect (and without a cascading render).
+  const [pagination, setPagination] = useState({
+    subject: "all",
+    count: COURSE_PAGE_SIZE,
+  });
+  const visibleCount =
+    pagination.subject === activeSubject
+      ? pagination.count
+      : COURSE_PAGE_SIZE;
+  const visibleCourses = filteredCourses
+    ? filteredCourses.slice(0, visibleCount)
+    : null;
+  const remainingCourses = filteredCourses
+    ? filteredCourses.length - (visibleCourses?.length ?? 0)
+    : 0;
 
   return (
     <div>
@@ -355,8 +350,10 @@ export default function CoursesPage() {
         </div>
 
         {/* Subject filter dropdown — top-right of header, aligned with the
-            title. "All subjects" is the default so nothing is hidden on page
-            load; each option carries the number of course cards it holds. */}
+            title. It only exists when the student's branch has a curriculum
+            catalog; "All subjects" is the default and each option carries the
+            number of course cards filed under that material. */}
+        {catalog.length > 0 ? (
         <div className="flex items-center gap-2 pt-1">
           <Select
               value={activeSubject}
@@ -404,6 +401,7 @@ export default function CoursesPage() {
               </SelectContent>
           </Select>
         </div>
+        ) : null}
       </div>
       )}
 
@@ -495,11 +493,33 @@ export default function CoursesPage() {
           ) : (
             <div className="mt-4">
               <CourseCardsGrid
-                courses={filteredCourses}
+                courses={visibleCourses ?? []}
                 training={student.training}
                 onOpenCourse={setSelected}
                 teacherNameMap={teacherNameMap}
               />
+              {remainingCourses > 0 ? (
+                <div className="mt-6 flex flex-col items-center gap-2">
+                  <Button
+                    variant="outline"
+                    className="border-zinc-300 text-zinc-900 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-900"
+                    onClick={() =>
+                      setPagination({
+                        subject: activeSubject,
+                        count: visibleCount + COURSE_PAGE_SIZE,
+                      })
+                    }
+                  >
+                    {t("Load more courses")}
+                  </Button>
+                  <p className="text-xs text-muted-foreground">
+                    {t("{shown} of {total} courses", {
+                      shown: visibleCourses?.length ?? 0,
+                      total: filteredCourses.length,
+                    })}
+                  </p>
+                </div>
+              ) : null}
             </div>
           )}
         </>
