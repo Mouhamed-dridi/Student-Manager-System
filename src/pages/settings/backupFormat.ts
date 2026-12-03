@@ -272,9 +272,9 @@ const excelValue = (value: unknown): string | number | boolean => {
 };
 
 /** XLSX workbook bytes for a source — used per-card and inside the zip. */
-export function workbookBytesForSections(
+export async function workbookBytesForSections(
   sections: BackupSection[],
-): ArrayBuffer {
+): Promise<ArrayBuffer> {
   const columns = Array.from(
     new Set(
       sections.flatMap((section) =>
@@ -627,7 +627,7 @@ export async function parseSpreadsheetFile(
   const data = new Uint8Array(await file.arrayBuffer());
   let grid: unknown[][];
   try {
-    grid = readSpreadsheetRowsFromBytes(data, {
+    grid = await readSpreadsheetRowsFromBytes(data, {
       raw: false,
       defval: "",
     });

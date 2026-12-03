@@ -9,9 +9,7 @@ import {
 } from "./api";
 import {
   INVALID_LICENSE_KEY_MESSAGE,
-  LICENSE_STATUS_ACTIVE,
   licenseDaysRemaining,
-  licenseExpiryForKey,
   licensePlanLabel,
   parseLicenseKey,
 } from "./license";
@@ -121,9 +119,14 @@ export interface LicenseActivationResult {
 }
 
 /**
- * Validates a key, computes its expiry from the prefix's term and writes the
- * four license columns. Returns a result union instead of throwing so the lock
- * screen and the License tab can both render the message inline.
+ * Validates the key's shape, then asks the database to activate it.
+ *
+ * The expiry is no longer computed here: `activate_license_key()` derives the
+ * term from the prefix and stamps `license_expires_at` server-side, and the
+ * client is denied direct writes to the license columns. The local format check
+ * only exists so an obviously malformed key is rejected without a round trip.
+ * Returns a result union instead of throwing so the lock screen and the License
+ * tab can both render the message inline.
  */
 export async function activateLicenseKey(
   rawKey: string,
@@ -131,33 +134,30 @@ export async function activateLicenseKey(
   const parsed = parseLicenseKey(rawKey);
   if (!parsed) return { ok: false, error: INVALID_LICENSE_KEY_MESSAGE };
 
-  const expiry = licenseExpiryForKey(parsed.key);
-  if (!expiry) return { ok: false, error: INVALID_LICENSE_KEY_MESSAGE };
-
-  const expiresAt = expiry.toISOString();
   try {
-    await saveLicenseActivation({
-      licenseKey: parsed.key,
-      licensePlan: parsed.plan.label,
-      licenseStatus: LICENSE_STATUS_ACTIVE,
-      licenseExpiresAt: expiresAt,
+    // The server is the source of truth for key, plan, status and expiry.
+    const stored = await saveLicenseActivation(parsed.key);
+
+    mutationVersion += 1;
+
+    publish({
+      licenseKey: stored.licenseKey,
+      plan: stored.licensePlan,
+      status: stored.licenseStatus,
+      expiresAt: stored.licenseExpiresAt,
+      loaded: true,
+      error: null,
     });
+
+    return {
+      ok: true,
+      key: stored.licenseKey,
+      plan: stored.licensePlan,
+      expiresAt: stored.licenseExpiresAt,
+    };
   } catch (error) {
     return { ok: false, error: errorMessage(error) };
   }
-
-  mutationVersion += 1;
-
-  publish({
-    licenseKey: parsed.key,
-    plan: parsed.plan.label,
-    status: LICENSE_STATUS_ACTIVE,
-    expiresAt,
-    loaded: true,
-    error: null,
-  });
-
-  return { ok: true, key: parsed.key, plan: parsed.plan.label, expiresAt };
 }
 
 export interface LicenseState extends LicenseSnapshot {

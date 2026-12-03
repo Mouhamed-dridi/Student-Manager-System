@@ -117,7 +117,9 @@ async function readRowsFromBytes(
   assertReadable(bytes, maxBytes);
 
   const XLSX = await loadXlsx();
-  let workbook: XlsxModule["WorkBook"];
+  // Derived from `read` so this keeps compiling if the engine renames or stops
+  // exporting its WorkBook type (xlsx 0.20 no longer exposes it as a property).
+  let workbook: ReturnType<XlsxModule["read"]>;
   try {
     // `sheetRows` stops the parser early instead of materialising a huge sheet.
     workbook = XLSX.read(bytes, { type: "array", sheetRows: maxRows + 1 });

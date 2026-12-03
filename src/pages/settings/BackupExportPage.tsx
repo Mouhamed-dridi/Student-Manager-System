@@ -208,7 +208,7 @@ export function BackupExportPage() {
           "text/plain",
         );
       } else {
-        const blob = new Blob([workbookBytesForSections(sections)], {
+        const blob = new Blob([await workbookBytesForSections(sections)], {
           type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         });
         const url = URL.createObjectURL(blob);

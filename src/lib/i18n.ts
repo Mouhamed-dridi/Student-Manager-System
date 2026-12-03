@@ -1344,6 +1344,10 @@ const FRENCH: Record<string, string> = {
   "Access has been blocked by the center.":
     "L'accès a été bloqué par le centre.",
   "Incorrect name or password.": "Nom ou mot de passe incorrect.",
+  "Name or email": "Nom ou e-mail",
+  "Enter your name or email": "Saisissez votre nom ou votre e-mail",
+  "This name matches more than one account. Sign in with your email address.":
+    "Ce nom correspond à plusieurs comptes. Connectez-vous avec votre adresse e-mail.",
   "Teacher Portal": "Portail enseignant",
   "Student Manager System": "Système de gestion des étudiants",
   Logout: "Déconnexion",
@@ -1355,6 +1359,55 @@ const FRENCH: Record<string, string> = {
     "Voulez-vous vraiment quitter l'application ?",
   Stay: "Rester",
   Leave: "Quitter",
+
+  // -------------------------------------------- audited gaps: payments & users
+  "Branch / Program": "Filière / Programme",
+  "Search payments...": "Rechercher des paiements…",
+  "Total Collected": "Total encaissé",
+  "Total Transactions": "Total des transactions",
+  "Current Month Revenue": "Revenus du mois en cours",
+  "No payments match your search or filters.":
+    "Aucun paiement ne correspond à votre recherche ou à vos filtres.",
+  "Print receipt for {name}": "Imprimer le reçu de {name}",
+  "Edit payment": "Modifier le paiement",
+  "Edit payment for {name}": "Modifier le paiement de {name}",
+  "Move to trash": "Mettre à la corbeille",
+  "Delete payment for {name}": "Supprimer le paiement de {name}",
+  "Edit account": "Modifier le compte",
+  "Only the role and password can be edited.":
+    "Seuls le rôle et le mot de passe peuvent être modifiés.",
+  "Account identity": "Identité du compte",
+  "Email / Username": "E-mail / Nom d'utilisateur",
+  Role: "Rôle",
+  "Roles are fixed by the record type and cannot be changed here.":
+    "Les rôles sont fixés par le type d'enregistrement et ne peuvent pas être modifiés ici.",
+  "Save Password": "Enregistrer le mot de passe",
+  "New Password": "Nouveau mot de passe",
+  "Confirm Password": "Confirmer le mot de passe",
+  "Generate Password": "Générer un mot de passe",
+  "Copied to clipboard": "Copié dans le presse-papiers",
+  "Generated passwords are copied automatically.":
+    "Les mots de passe générés sont copiés automatiquement.",
+  "Passwords do not match.": "Les mots de passe ne correspondent pas.",
+  "Add Operator": "Ajouter un opérateur",
+  "Create an administrator or operator account.":
+    "Créer un compte administrateur ou opérateur.",
+  "Operator accounts are not stored yet. This form is ready for database wiring.":
+    "Les comptes opérateurs ne sont pas encore enregistrés. Ce formulaire est prêt à être relié à la base de données.",
+
+  // -------------------------------------------------- audited gaps: pickers
+  "Select a program": "Sélectionnez un programme",
+  "Select a training": "Sélectionnez une formation",
+  Open: "Ouvrir",
+  "Loading teachers…": "Chargement des enseignants…",
+
+  // -------------------------------------------------- audited gaps: session
+  "Your session expired. Please sign in again.":
+    "Votre session a expiré. Veuillez vous reconnecter.",
+  "Contact your center administrator":
+    "Contactez l'administrateur de votre centre",
+  "Your center's license needs to be renewed. Ask your center administrator to activate a new key.":
+    "La licence de votre centre doit être renouvelée. Demandez à l'administrateur de votre centre d'activer une nouvelle clé.",
 };
 
 function parseLanguage(value: unknown): Language | null {

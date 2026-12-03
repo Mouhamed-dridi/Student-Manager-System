@@ -15,16 +15,18 @@ import { ArrowRight, BookOpen, UserRound, Users } from "lucide-react";
 import { DataError, DataLoading } from "@/components/DataState";
 import {
   assignBranchMaterialTeacher,
+  countStudentsForTrainings,
   errorMessage,
   listBranchMaterials,
   listBranches,
   listPlanning,
-  listStudents,
+  listStudentsForTraining,
   listTeacherCourses,
   listTeachers,
   type BranchMaterialRecord,
   type BranchRecord,
 } from "@/lib/api";
+import { Button } from "@/components/ui/button";
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
 import { subjectTone } from "@/lib/subjectColors";
 import type { TeacherCourseRecord } from "@/lib/trainings";
@@ -42,10 +44,53 @@ export type Branch = BranchRecord;
 interface BranchesData {
   branches: BranchRecord[];
   materials: BranchMaterialRecord[];
-  planning: PlanningRecord[];
   teachers: Teacher[];
-  courses: TeacherCourseRecord[];
+  /** Students per training id — the card prints a number, not the roster. */
+  studentCounts: Map<string, number>;
+}
+
+/** Fetched when a class file opens; scoped to that branch's training. */
+interface BranchRoster {
+  trainingId: string;
   students: Student[];
+}
+
+/** Fetched when the timetable opens: conflicts need every branch's rows. */
+interface BranchSchedule {
+  planning: PlanningRecord[];
+  courses: TeacherCourseRecord[];
+}
+
+function LoadingView({
+  title,
+  label,
+  error,
+  onBack,
+  backLabel,
+}: {
+  title: string;
+  label: string;
+  error: string | null;
+  onBack: () => void;
+  backLabel: string;
+}) {
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="min-w-0 truncate text-2xl font-semibold">{title}</h2>
+        <Button variant="outline" onClick={onBack}>
+          {backLabel}
+        </Button>
+      </div>
+      {error ? (
+        <div className="mt-4">
+          <DataError message={error} />
+        </div>
+      ) : (
+        <DataLoading label={label} />
+      )}
+    </div>
+  );
 }
 
 function teacherNamesOf(
@@ -131,18 +176,29 @@ export default function BranchesPage() {
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [timetableOpen, setTimetableOpen] = useState(false);
+  // The full students/planning/courses tables used to be fetched before the
+  // grid could paint a single card. They are now loaded by the view that needs
+  // them: a scoped roster for the class file, planning + courses for the
+  // timetable.
+  const [roster, setRoster] = useState<BranchRoster | null>(null);
+  const [schedule, setSchedule] = useState<BranchSchedule | null>(null);
+  const [rosterError, setRosterError] = useState<string | null>(null);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
 
   const load = useCallback(async (): Promise<BranchesData> => {
-    const [branches, materials, planning, teachers, courses, students] =
-      await Promise.all([
-        listBranches(),
-        listBranchMaterials(),
-        listPlanning(),
-        listTeachers(),
-        listTeacherCourses(),
-        listStudents(),
-      ]);
-    return { branches, materials, planning, teachers, courses, students };
+    const [branches, materials, teachers] = await Promise.all([
+      listBranches(),
+      listBranchMaterials(),
+      listTeachers(),
+    ]);
+    // Counts need the branch ids, so they are a second small wave of exact
+    // HEAD counts rather than another full-table read.
+    const studentCounts = await countStudentsForTrainings(
+      branches
+        .map((branch) => branch.trainingId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    return { branches, materials, teachers, studentCounts };
   }, []);
 
   useEffect(() => {
@@ -163,12 +219,31 @@ export default function BranchesPage() {
 
   const reload = useCallback(async () => {
     try {
-      setData(await load());
+      const next = await load();
+      setData(next);
       setError(null);
+      // Refresh the views that are actually open after a write, so their page
+      // and the grid behind them agree.
+      const trainingId =
+        next.branches.find((branch) => branch.id === selectedId)?.trainingId ||
+        null;
+      if (trainingId && roster?.trainingId === trainingId) {
+        setRoster({
+          trainingId,
+          students: await listStudentsForTraining(trainingId),
+        });
+      }
+      if (timetableOpen && schedule) {
+        const [planning, courses] = await Promise.all([
+          listPlanning(),
+          listTeacherCourses(),
+        ]);
+        setSchedule({ planning, courses });
+      }
     } catch (err) {
       setError(errorMessage(err));
     }
-  }, [load]);
+  }, [load, selectedId, roster?.trainingId, schedule, timetableOpen]);
 
   // Strict specialty matching applies to stored rows too, not just the
   // dropdowns: once per visit, clear an assignment whose teacher does not match
@@ -208,6 +283,45 @@ export default function BranchesPage() {
     })();
   }, [data, reload]);
 
+  // Which class file / timetable is open. Resolved before the lazy-load
+  // effects so they can follow the selection.
+  const selectedBranch =
+    data?.branches.find((branch) => branch.id === selectedId) ?? null;
+  const selectedTrainingId = selectedBranch?.trainingId || null;
+
+  useEffect(() => {
+    if (!selectedTrainingId) return;
+    if (roster?.trainingId === selectedTrainingId) return;
+    let cancelled = false;
+    setRosterError(null);
+    listStudentsForTraining(selectedTrainingId)
+      .then((students) => {
+        if (!cancelled) setRoster({ trainingId: selectedTrainingId, students });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setRosterError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTrainingId, roster?.trainingId]);
+
+  useEffect(() => {
+    if (!timetableOpen || schedule) return;
+    let cancelled = false;
+    setScheduleError(null);
+    Promise.all([listPlanning(), listTeacherCourses()])
+      .then(([planning, courses]) => {
+        if (!cancelled) setSchedule({ planning, courses });
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setScheduleError(errorMessage(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [timetableOpen, schedule]);
+
   // Branches and their materials are not in the realtime publication, so a
   // quiet refetch on focus keeps the grid in step with other tabs.
   useRefetchOnFocus(reload);
@@ -227,17 +341,27 @@ export default function BranchesPage() {
     );
   }
 
-  const selected =
-    data.branches.find((branch) => branch.id === selectedId) ?? null;
+  const selected = selectedBranch;
 
   if (selected && timetableOpen) {
+    if (!schedule) {
+      return (
+        <LoadingView
+          title={selected.name}
+          label="Loading timetable…"
+          error={scheduleError}
+          onBack={() => setTimetableOpen(false)}
+          backLabel="Back to class"
+        />
+      );
+    }
     return (
       <BranchPlanningPage
         key={selected.id}
         branch={selected}
-        planning={data.planning}
+        planning={schedule.planning}
         teachers={data.teachers}
-        courses={data.courses}
+        courses={schedule.courses}
         onBack={() => setTimetableOpen(false)}
         onReload={reload}
       />
@@ -245,13 +369,33 @@ export default function BranchesPage() {
   }
 
   if (selected) {
+    // A branch without a training has no roster to fetch; every other branch
+    // waits for its scoped class query rather than printing an empty roster.
+    const enrolledStudents =
+      !selected.trainingId || roster?.trainingId === selected.trainingId
+        ? (roster?.students ?? [])
+        : null;
+    if (enrolledStudents === null) {
+      return (
+        <LoadingView
+          title={selected.name}
+          label="Loading class…"
+          error={rosterError}
+          onBack={() => {
+            setSelectedId(null);
+            setTimetableOpen(false);
+          }}
+          backLabel="Back to branches"
+        />
+      );
+    }
     return (
       <BranchDetailPage
         key={selected.id}
         branch={selected}
         materials={data.materials}
         teachers={data.teachers}
-        enrolledStudents={data.students}
+        enrolledStudents={enrolledStudents}
         onBack={() => {
           setSelectedId(null);
           setTimetableOpen(false);
@@ -270,14 +414,6 @@ export default function BranchesPage() {
     materialCountByBranch.set(
       material.branchId,
       (materialCountByBranch.get(material.branchId) ?? 0) + 1,
-    );
-  }
-  const studentCountByTraining = new Map<string, number>();
-  for (const student of data.students) {
-    if (!student.trainingId) continue;
-    studentCountByTraining.set(
-      student.trainingId,
-      (studentCountByTraining.get(student.trainingId) ?? 0) + 1,
     );
   }
 
@@ -321,7 +457,7 @@ export default function BranchesPage() {
               materialCount={materialCountByBranch.get(branch.id) ?? 0}
               studentCount={
                 branch.trainingId
-                  ? (studentCountByTraining.get(branch.trainingId) ?? 0)
+                  ? (data.studentCounts.get(branch.trainingId) ?? 0)
                   : 0
               }
               onOpen={() => {

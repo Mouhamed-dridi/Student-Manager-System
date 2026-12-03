@@ -13,6 +13,7 @@ import {
   watchLicenseChanges,
 } from "@/lib/licenseStore";
 import { getRole } from "@/lib/session";
+import SessionTimeoutGuard from "@/components/SessionTimeoutGuard";
 import { useI18n } from "@/lib/i18n";
 
 function homeFor(role: string | null) {
@@ -98,6 +99,7 @@ export default function App() {
     <>
       <DocumentMeta />
       <LicenseGate>
+        <SessionTimeoutGuard />
         <Suspense
           fallback={
             <div className="p-6">

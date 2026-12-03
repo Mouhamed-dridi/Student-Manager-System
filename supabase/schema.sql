@@ -832,6 +832,17 @@ end $$;
 -- --------------------------------------------------------------------- RLS -
 -- The app has no Supabase Auth accounts; everyone shares the same data via
 -- the publishable/anon key, so these policies allow full access for `anon`.
+--
+-- This block is the reference snapshot for a fresh PRE-AUTH install. It is
+-- deliberately permissive: with no auth there is no identity for a policy to
+-- scope to, and denying `anon` here would break login and every portal.
+--
+-- The audited, consolidated baseline and the staged role/ownership lockdown
+-- live in supabase/migrations/ — read supabase/migrations/README.md before
+-- changing anything here:
+--   0001_baseline_rls_coverage.sql  safe today, access unchanged
+--   0002..0005                      require the Supabase Auth rollout
+--
 do $$
 declare
   t text;

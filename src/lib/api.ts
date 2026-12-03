@@ -1,5 +1,6 @@
 import { supabase } from "@/lib/supabase";
 import { getRole } from "@/lib/session";
+import { INVALID_LICENSE_KEY_MESSAGE } from "@/lib/license";
 import { setTheme } from "@/lib/theme";
 import { bucketForMaterial, COURSE_COVERS_BUCKET } from "@/lib/courseBuckets";
 import {
@@ -445,6 +446,76 @@ export async function listStudents(): Promise<Student[]> {
     );
   }
   return students;
+}
+
+/**
+ * Students of one class, for the Branches class file. Same row mapper as
+ * `listStudents()`, but scoped server-side to the branch's training so opening
+ * one class never downloads the whole students table.
+ */
+export async function listStudentsForTraining(
+  trainingId: string,
+): Promise<Student[]> {
+  if (!trainingId) return [];
+  const capabilities = await generalTrashCapabilities();
+  let builder = supabase
+    .from("students")
+    .select(STUDENT_SELECT)
+    .eq("training_id", trainingId);
+  if (capabilities.students) {
+    builder = builder.or("is_deleted.is.false,is_deleted.is.null");
+  }
+  const { data, error } = await withTimeout(builder);
+  if (error) throw new Error(error.message);
+  const students = (data ?? []).map((row) => studentFromRow(row as StudentRow));
+  return capabilities.students
+    ? students
+    : students.filter(
+        (s) => !localGeneralTrashDeletedAt.has(generalTrashKey("students", s.id)),
+      );
+}
+
+/**
+ * Enrolment count per training, used by the Branches grid.
+ *
+ * The grid only prints a number, so it must not read the students table: a
+ * plain `select training_id` would be truncated by PostgREST's row limit on a
+ * large center anyway. One exact HEAD count per class keeps the answer correct
+ * and sends no rows at all.
+ */
+export async function countStudentsForTrainings(
+  trainingIds: string[],
+): Promise<Map<string, number>> {
+  const ids = [...new Set(trainingIds.filter(Boolean))];
+  const counts = new Map<string, number>();
+  if (ids.length === 0) return counts;
+  const capabilities = await generalTrashCapabilities();
+  if (!capabilities.students) {
+    // Legacy schema without the soft-delete columns: a per-class count cannot
+    // exclude locally trashed rows, so count the filtered list instead.
+    for (const student of await listStudents()) {
+      if (!student.trainingId) continue;
+      counts.set(
+        student.trainingId,
+        (counts.get(student.trainingId) ?? 0) + 1,
+      );
+    }
+    return counts;
+  }
+  await Promise.all(
+    ids.map(async (trainingId) => {
+      const { count, error } = await withTimeout(
+        supabase
+          .from("students")
+          .select("id", { count: "exact", head: true })
+          .eq("training_id", trainingId)
+          .or("is_deleted.is.false,is_deleted.is.null"),
+      );
+      if (error) throw new Error(error.message);
+      counts.set(trainingId, count ?? 0);
+    }),
+  );
+  return counts;
 }
 
 export async function getStudentById(id: string): Promise<Student | null> {
@@ -6123,10 +6194,9 @@ function centerRowFromSettings(settings: AppSettings): Record<string, unknown> {
       Number.isFinite(settings.sessionTimeoutMinutes)
         ? Math.max(0, Math.round(settings.sessionTimeoutMinutes))
         : null,
-    license_key: settings.licenseKey?.trim() || null,
-    license_plan: settings.licensePlan?.trim() || null,
-    license_status: settings.licenseStatus?.trim() || null,
-    license_expires_at: settings.licenseExpiresAt ?? null,
+    // The four license columns are deliberately NOT written here: they are owned
+    // by the `activate_license_key()` RPC (and revoked for the client key), so a
+    // Settings > Save can never re-stamp an expiry from a browser-computed value.
     last_backup_at: settings.lastBackupAt ?? null,
   };
 }
@@ -6215,51 +6285,91 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   if (error) throw centerSettingsError(error);
 }
 
-/** The four license columns written when a key is activated. */
-export interface LicenseActivation {
+/** The four license columns as stored by the database function. */
+export interface StoredLicenseActivation {
   licenseKey: string;
   /** Plan label: "1 Month" | "3 Months" | "1 Year". */
   licensePlan: string;
   /** Always "Active" for a freshly activated key. */
   licenseStatus: string;
-  /** ISO timestamp computed from the key's prefix. */
+  /** ISO timestamp computed by the database from the key's prefix. */
   licenseExpiresAt: string;
 }
 
+/** Named in the error a database without the function receives. */
+const LICENSE_ACTIVATION_MIGRATION = "supabase/license-activation-migration.sql";
+
 /**
- * Writes only the license columns on `center_settings` row id = 1, so the lock
- * screen can activate a key before the rest of the app (and the rest of the
- * settings form) has loaded without overwriting branding or preferences.
+ * Activates a key through `public.activate_license_key()`.
  *
- * An upsert is used because a database seeded without row 1 would otherwise
- * update zero rows and silently do nothing. The localStorage cache is only
- * mirrored after the write succeeds, so a rejected key never looks active on
- * the next boot.
+ * The expiration used to be computed in the browser and written with a plain
+ * `center_settings` upsert, so anyone holding the publishable key could PATCH
+ * `license_expires_at` to any date they liked. The database function now owns
+ * the whole write: it validates the key shape, derives the term from the prefix
+ * (`M-` 30 days, `3-` 90, `Y-` 365) and stamps the expiration itself. The same
+ * migration revokes client UPDATE on the four license columns and DELETE on the
+ * row, so the REST API can no longer set them directly.
+ *
+ * The localStorage cache is mirrored only after the write succeeds, so a
+ * rejected key never looks active on the next boot.
  */
 export async function saveLicenseActivation(
-  activation: LicenseActivation,
-): Promise<void> {
-  const { error } = await withTimeout(
-    supabase.from("center_settings").upsert(
-      {
-        id: CENTER_SETTINGS_ID,
-        license_key: activation.licenseKey,
-        license_plan: activation.licensePlan,
-        license_status: activation.licenseStatus,
-        license_expires_at: activation.licenseExpiresAt,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "id" },
-    ),
+  rawKey: string,
+): Promise<StoredLicenseActivation> {
+  const { data, error } = await withTimeout(
+    supabase.rpc("activate_license_key", { p_key: rawKey }),
   );
-  if (error) throw centerSettingsError(error);
+
+  if (error) {
+    const message = `${error.code ?? ""} ${error.message}`;
+    if (/invalid_license_key|22023/i.test(message)) {
+      throw new Error(INVALID_LICENSE_KEY_MESSAGE);
+    }
+    if (
+      /could not find the function|schema cache|PGRST20[25]|42(883|P01)/i.test(
+        message,
+      )
+    ) {
+      throw new Error(
+        `License activation needs a database function that is not installed yet. Run ${LICENSE_ACTIVATION_MIGRATION} in the Supabase SQL Editor, then try the key again.`,
+      );
+    }
+    throw centerSettingsError(error);
+  }
+
+  // `returns table (...)` answers with an array; tolerate a single object too.
+  const row = (Array.isArray(data) ? data[0] : data) as
+    | {
+        license_key: string | null;
+        license_plan: string | null;
+        license_status: string | null;
+        license_expires_at: string | null;
+      }
+    | null
+    | undefined;
+
+  if (!row?.license_key || !row.license_expires_at) {
+    throw new Error(
+      `License activation returned nothing. Run ${LICENSE_ACTIVATION_MIGRATION} in the Supabase SQL Editor, then try the key again.`,
+    );
+  }
+
+  const stored: StoredLicenseActivation = {
+    licenseKey: row.license_key,
+    licensePlan: row.license_plan ?? "",
+    licenseStatus: row.license_status ?? "",
+    licenseExpiresAt: row.license_expires_at,
+  };
+
   writeLocalSettingsStore({
     ...readLocalSettingsStore(),
-    license_key: activation.licenseKey,
-    license_plan: activation.licensePlan,
-    license_status: activation.licenseStatus,
-    license_expires_at: activation.licenseExpiresAt,
+    license_key: stored.licenseKey,
+    license_plan: stored.licensePlan,
+    license_status: stored.licenseStatus,
+    license_expires_at: stored.licenseExpiresAt,
   });
+
+  return stored;
 }
 
 /**

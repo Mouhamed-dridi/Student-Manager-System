@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import ErrorBoundary from "@/components/ErrorBoundary";
 import { ChevronDown, Menu } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import MobileNavDrawer from "@/components/MobileNavDrawer";
@@ -274,7 +275,9 @@ function LayoutShell() {
 
         {/* Content */}
         <main className="w-full flex-1 overflow-auto p-4 sm:p-6">
-          {pages[active]}
+          <ErrorBoundary key={active}>
+            {pages[active]}
+          </ErrorBoundary>
         </main>
       </div>
 

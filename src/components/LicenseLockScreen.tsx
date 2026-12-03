@@ -9,6 +9,7 @@ import {
   formatLicenseDate,
 } from "@/lib/license";
 import { activateLicenseKey } from "@/lib/licenseStore";
+import { getRole } from "@/lib/session";
 
 type LockScreenMode = "checking" | "locked";
 
@@ -49,6 +50,12 @@ export function LicenseLockScreen({
   const [error, setError] = useState<string | null>(null);
 
   const checking = mode === "checking";
+  // Operators (and an admin at the signed-out login screen) activate keys;
+  // teachers and students are told who to ask instead of being handed a form
+  // they should not use. This is UX guidance, not enforcement — the real gate
+  // is the RLS/storage lockdown in supabase/migrations.
+  const role = getRole();
+  const canActivate = role !== "teacher" && role !== "student";
 
   const expiry = expiresAt ? new Date(expiresAt) : null;
   const validExpiry =
@@ -155,6 +162,7 @@ export function LicenseLockScreen({
             </p>
           )}
 
+          {canActivate ? (
           <form onSubmit={handleSubmit} className="mt-5 space-y-3">
             <label
               htmlFor="lock-license-key"
@@ -197,7 +205,20 @@ export function LicenseLockScreen({
               {!activating && <ArrowRight className="h-4 w-4" />}
             </button>
           </form>
+          ) : (
+            <div className="mt-5 rounded-lg border border-zinc-800 bg-zinc-950/70 px-4 py-4">
+              <p className="text-xs font-medium uppercase tracking-[0.14em] text-zinc-500">
+                {t("Contact your center administrator")}
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-zinc-400">
+                {t(
+                  "Your center's license needs to be renewed. Ask your center administrator to activate a new key.",
+                )}
+              </p>
+            </div>
+          )}
 
+          {canActivate && (
           <div className="mt-6 border-t border-zinc-800 pt-4">
             <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-zinc-600">
               {t("Accepted key formats")}
@@ -218,6 +239,7 @@ export function LicenseLockScreen({
               ))}
             </div>
           </div>
+          )}
         </div>
 
         <p className="mt-5 flex items-center justify-center gap-1.5 text-center text-xs text-zinc-600">
