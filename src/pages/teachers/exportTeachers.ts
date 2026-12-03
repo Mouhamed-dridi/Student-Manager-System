@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import { writeSpreadsheetFile } from "@/lib/spreadsheet";
 import type { Teacher } from "./TeacherForm";
 
 export function exportTeachers(teachers: Teacher[]): void {
@@ -13,7 +13,7 @@ export function exportTeachers(teachers: Teacher[]): void {
     t.phone,
     t.email,
   ]);
-  const worksheet = XLSX.utils.aoa_to_sheet([
+  const worksheetRows = [
     [
       "Full Name",
       "Specialty",
@@ -25,9 +25,7 @@ export function exportTeachers(teachers: Teacher[]): void {
       "Email",
     ],
     ...rows,
-  ]);
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "Teachers");
+  ];
   const date = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(workbook, `teachers-${date}.xlsx`);
+  writeSpreadsheetFile(`teachers-${date}.xlsx`, "Teachers", worksheetRows);
 }

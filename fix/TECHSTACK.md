@@ -38,25 +38,24 @@
 |---|---|---|---|
 | UI framework | **React** | 19.3.1 | Function components + hooks, `StrictMode` |
 | DOM renderer | **react-dom** | 19.3.1 | `createRoot` |
-| Language | **TypeScript** | ~6.0.2 | `verbatimModuleSyntax`, `erasableSyntaxOnly`; `strict` **off** |
-| Build tool / dev server | **Vite** | 8.2.0 | `@vitejs/plugin-react` 6.0.4 |
-| Styling engine | **Tailwind CSS** | 4.3.3 | v4 via `@tailwindcss/vite`, **no `tailwind.config.js`** |
+| Language | **TypeScript** | ~6.0.3 | `verbatimModuleSyntax`, `erasableSyntaxOnly`; `strict` **off** |
+| Build tool / dev server | **Vite** | 8.4.1 | `@vitejs/plugin-react` 6.3.1 |
+| Styling engine | **Tailwind CSS** | 4.3.5 | v4 via `@tailwindcss/vite`, **no `tailwind.config.js`** |
 | Theme tokens | `@theme inline` in `src/index.css` | — | OKLCH color scale, radius scale, dark variant |
-| Component kit | **shadcn/ui** (`base-nova`) | CLI 4.18.0 | Wraps **Base UI**, not Radix |
-| Primitive lib | **@base-ui/react** | 1.7.0 | Dialog, Select, Tabs, Switch, Sheet… |
+| Component kit | **shadcn/ui** (`base-nova`) | CLI 4.24.0 (dev) | Wraps **Base UI**, not Radix |
+| Primitive lib | **@base-ui/react** | 1.9.0 | Dialog, Select, Tabs, Switch, Sheet… |
 | Variants | **class-variance-authority** | 0.7.1 | `button.tsx` etc. |
-| Class merging | **clsx** + **tailwind-merge** | 2.1.1 / 3.6.0 | `cn()` in `src/lib/utils.ts` |
+| Class merging | **clsx** + **tailwind-merge** | 2.1.1 / 3.7.3 | `cn()` in `src/lib/utils.ts` |
 | Animation utilities | **tw-animate-css** | 1.4.0 | Tailwind v4-compatible |
-| Routing | **react-router-dom** | 7.18.2 | `/login`, `/dashboard`, `/student`, `/teacher` |
-| Icons (UI) | **lucide-react** | 1.33.0 | Everywhere in `components/ui` |
+| Routing | **react-router-dom** | 7.18.7 | `/login`, `/dashboard`, `/student`, `/teacher` |
+| Icons (UI) | **lucide-react** | 1.87.0 | Everywhere in `components/ui` |
 | Icons (brands) | **FontAwesome 7** | 7.3.1 | LinkedIn / WhatsApp / envelope on profile pages only |
 | Font | **Geist Variable** | 5.3.0 | Self-hosted via `@fontsource-variable/geist` |
-| Charts | **recharts** | 3.10.1 | Dashboard widgets |
-| PDF export | **jsPDF** + **jsPDF-AutoTable** | 4.2.1 / 5.0.8 | Planning, payments, attendance |
-| Excel import/export | **SheetJS (`xlsx`)** | 0.18.5 | `.xlsx`/`.csv` parsing + export |
-| ZIP | **jszip** | 3.10.2 | Full-system backup archives |
-| Backend client | **@supabase/supabase-js** | 2.112.3 | The only network layer |
-| SSR helper | **@supabase/ssr** | 0.12.4 | Installed, **not used** for auth |
+| Charts | **recharts** | 3.11.3 | Dashboard widgets (needs the `react-is` peer) |
+| PDF export | **jsPDF** + **jsPDF-AutoTable** | 4.2.1 / 5.0.9 | Planning, payments, attendance |
+| Spreadsheet engine | **SheetJS (`xlsx`)** | 0.18.5 | `.xlsx`/`.csv` read + write, isolated in `src/lib/spreadsheet.ts` |
+| Backend client | **@supabase/supabase-js** | 2.120.0 | The only network layer |
+| React peer shim | **react-is** | 19.3.1 | Required at runtime by recharts |
 
 ### Frontend internals
 
@@ -68,6 +67,8 @@
 - **Branding/theme:** `src/lib/branding.ts` + `center_settings` row 1; `dark` class on `<html>`; cached in `localStorage` (`ssm-settings`, `ssm-theme`, `ssm-language`).
 - **Sessions:** cookies via `src/lib/session.ts` (`role`, `currentStudentId`, `currentTeacherId`, 24h) — **not** Supabase Auth.
 - **Data layer:** single file `src/lib/api.ts` (~6,600 lines) — all queries, mappers (`snake_case` → `camelCase`), schema probes, `withTimeout()`, storage uploads.
+- **Spreadsheet I/O:** `src/lib/spreadsheet.ts` is the only module that imports `xlsx`; it caps uploads at 10 MB / 20k rows / 256 columns, validates the container, and neutralizes formula injection on export. All importer/exporter modules call it.
+- **Lint:** oxlint 1.96; `react/purity` is turned off because date formatting during render is intentional and the rule was introduced by the upgrade.
 - **Scale:** ~190 TS/TSX files, ~47.6k source lines, 14 page domains (`students`, `teachers`, `branches`, `planification`, `pay`, `absence`, `events`, `publications`, `settings`, `teacher-portal`, `student-portal`, `dashboard`, `users`, `trash`).
 
 ---
@@ -161,32 +162,32 @@ Everything is npm (lockfile: `package-lock.json`). No yarn/pnpm workspace.
 
 ```bash
 npm install \
-  react@^19.3.1 react-dom@^19.3.1 \
-  react-router-dom@^7.18.2 \
-  @base-ui/react@^1.7.0 shadcn@^4.18.0 \
-  tailwindcss@^4.3.3 @tailwindcss/vite@^4.3.3 tw-animate-css@^1.4.0 \
-  class-variance-authority@^0.7.1 clsx@^2.1.1 tailwind-merge@^3.6.0 \
-  lucide-react@^1.33.0 \
+  react@^19.3.1 react-dom@^19.3.1 react-is@^19.3.1 \
+  react-router-dom@^7.18.7 \
+  @base-ui/react@^1.9.0 \
+  class-variance-authority@^0.7.1 clsx@^2.1.1 tailwind-merge@^3.7.3 \
+  lucide-react@^1.87.0 \
   @fontsource-variable/geist@^5.3.0 \
   @fortawesome/fontawesome-svg-core@^7.3.1 \
   @fortawesome/free-brands-svg-icons@^7.3.1 \
   @fortawesome/free-regular-svg-icons@^7.3.1 \
   @fortawesome/free-solid-svg-icons@^7.3.1 \
   @fortawesome/react-fontawesome@^3.5.0 \
-  @supabase/supabase-js@^2.112.3 @supabase/ssr@^0.12.4 \
-  recharts@^3.10.1 \
-  jspdf@^4.2.1 jspdf-autotable@^5.0.8 \
-  jszip@^3.10.2 xlsx@^0.18.5
+  @supabase/supabase-js@^2.120.0 \
+  recharts@^3.11.3 \
+  jspdf@^4.2.1 jspdf-autotable@^5.0.9 \
+  xlsx@^0.18.5
 ```
 
 ### Dev dependencies
 
 ```bash
 npm install -D \
-  vite@^8.2.0 @vitejs/plugin-react@^6.0.4 \
-  typescript@~6.0.2 \
-  oxlint@^1.75.0 \
-  @types/node@^24.13.3 @types/react@^19.2.17 @types/react-dom@^19.2.3
+  vite@^8.4.1 @vitejs/plugin-react@^6.3.1 \
+  tailwindcss@^4.3.5 @tailwindcss/vite@^4.3.5 tw-animate-css@^1.4.0 \
+  typescript@~6.0.3 \
+  oxlint@^1.96.0 shadcn@^4.24.0 \
+  @types/node@^24.19.4 @types/react@^19.3.3 @types/react-dom@^19.3.0
 ```
 
 ### One-shot
@@ -311,7 +312,7 @@ The closest thing to backend code is `src/lib/api.ts` — treat it as the reposi
 | Events / publications | `events/*`, `publications/*`, `EventCard` | `events`, `publications`, `event-covers` |
 | Courses | `CoursesPage`, `CourseDetailPage`, reviews | `courses`, `course_reviews`, `cours-*` buckets |
 | Settings / branding | `SettingsPage`, `LicenseTab` | `center_settings` row 1 |
-| Backup / restore | `BackupExportPage`, `fullBackup.ts`, JSZip | 14 core tables, JSON/SQL restore |
+| Backup / restore | `BackupExportPage`, `fullBackup.ts`, `spreadsheet.ts` | 14 core tables, JSON/SQL restore |
 | License | `license.ts`, `LicenseLockScreen` | `center_settings` license columns |
 
 ---
@@ -377,6 +378,7 @@ They assist development; none of them are runtime dependencies of the shipped ap
 - **Public storage buckets** — uploaded PDFs, videos, avatars and exam files are world-readable.
 - **License check is client-side** (`src/lib/license.ts`, mirrored in `token.md`); trivially bypassable.
 - **Never store secrets** in the DB, buckets or `.env.local` beyond the Supabase public key.
+- **`xlsx@0.18.5` (npm) has unfixed advisories** (prototype pollution / ReDoS). Mitigated by the size/row/column caps and single-module isolation; migrating to the SheetJS CDN build or another engine is the long-term fix.
 - **Do not read/commit** `superbase/passwordBD` (a stray folder; ignore it).
 
 ---

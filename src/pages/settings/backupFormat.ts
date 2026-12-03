@@ -1,4 +1,7 @@
-import * as XLSX from "xlsx";
+import {
+  readSpreadsheetRowsFromBytes,
+  spreadsheetWorkbookBytes,
+} from "@/lib/spreadsheet";
 import {
   countBackupRows,
   listBackupRows,
@@ -287,14 +290,7 @@ export function workbookBytesForSections(
       ),
     ),
   ];
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(
-    workbook,
-    XLSX.utils.aoa_to_sheet(aoa),
-    "backup",
-  );
-  const output = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
-  return output as ArrayBuffer;
+  return spreadsheetWorkbookBytes("backup", aoa);
 }
 
 // ----------------------------------------------------------------- SQL parse
@@ -629,14 +625,15 @@ export async function parseSpreadsheetFile(
   file: File,
 ): Promise<ParsedSpreadsheet> {
   const data = new Uint8Array(await file.arrayBuffer());
-  const workbook = XLSX.read(data, { type: "array" });
-  const sheet = workbook.Sheets[workbook.SheetNames[0]];
-  if (!sheet) return { columns: [], rows: [] };
-  const grid = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    raw: false,
-    defval: "",
-  });
+  let grid: unknown[][];
+  try {
+    grid = readSpreadsheetRowsFromBytes(data, {
+      raw: false,
+      defval: "",
+    });
+  } catch {
+    return { columns: [], rows: [] };
+  }
   if (grid.length < 2) return { columns: [], rows: [] };
   const columns = (grid[0] as unknown[]).map((col) => String(col ?? "").trim());
   const rows = (grid.slice(1) as unknown[][])

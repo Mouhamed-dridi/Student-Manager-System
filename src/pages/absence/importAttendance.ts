@@ -1,4 +1,9 @@
-import * as XLSX from "xlsx";
+import {
+  dateToDayString,
+  dateToTimeString,
+  formatSpreadsheetTime,
+  readSpreadsheetRows,
+} from "@/lib/spreadsheet";
 import type { AttendanceInput } from "@/lib/api";
 
 export interface AttendanceImportResult {
@@ -40,9 +45,7 @@ function normalizeHeader(value: unknown): string {
 function cellToString(value: unknown): string {
   if (value == null) return "";
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    const d = value;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    return dateToDayString(value);
   }
   return String(value).trim();
 }
@@ -50,16 +53,10 @@ function cellToString(value: unknown): string {
 function cellToTimeString(value: unknown): string {
   if (value == null) return "";
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    const d = value;
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    return dateToTimeString(value);
   }
   if (typeof value === "number") {
-    try {
-      return XLSX.SSF.format("hh:mm", value);
-    } catch {
-      return "";
-    }
+    return formatSpreadsheetTime(value);
   }
   return String(value).trim();
 }
@@ -67,16 +64,12 @@ function cellToTimeString(value: unknown): string {
 export async function parseAttendanceFile(
   file: File,
 ): Promise<AttendanceImportResult> {
-  const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: "array" });
-  const sheetName = workbook.SheetNames[0];
-  const sheet = sheetName ? workbook.Sheets[sheetName] : undefined;
-  if (!sheet) return { records: [], skipped: 0 };
-
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    blankrows: false,
-  });
+  let rows: unknown[][];
+  try {
+    rows = await readSpreadsheetRows(file);
+  } catch {
+    return { records: [], skipped: 0 };
+  }
   if (rows.length < 2) return { records: [], skipped: 0 };
 
   const columns: (Field | null)[] = (rows[0] ?? []).map(

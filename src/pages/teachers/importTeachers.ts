@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import { readSpreadsheetRows } from "@/lib/spreadsheet";
 import type { Teacher } from "./TeacherForm";
 
 export interface TeacherImportRow {
@@ -38,16 +38,12 @@ export async function parseTeacherFile(
   file: File,
   existingEmails: string[],
 ): Promise<ImportResult> {
-  const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: "array" });
-  const sheetName = workbook.SheetNames[0];
-  const sheet = sheetName ? workbook.Sheets[sheetName] : undefined;
-  if (!sheet) return { rows: [], missingData: 0 };
-
-  const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    blankrows: false,
-  });
+  let rows: unknown[][];
+  try {
+    rows = await readSpreadsheetRows(file);
+  } catch {
+    return { rows: [], missingData: 0 };
+  }
   if (rows.length < 2) return { rows: [], missingData: 0 };
 
   const columns: (Field | null)[] = (rows[0] ?? []).map(

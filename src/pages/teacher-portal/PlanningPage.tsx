@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
-import * as XLSX from "xlsx";
+import { writeSpreadsheetFile } from "@/lib/spreadsheet";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -720,13 +720,10 @@ export default function PlanningPage() {
   const fileStem = `planning-${weekKeys[0]}`;
 
   const exportExcel = () => {
-    const worksheet = XLSX.utils.aoa_to_sheet([
+    writeSpreadsheetFile(`${fileStem}.xlsx`, "Planning", [
       exportHeaders,
       ...exportRows,
     ]);
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Planning");
-    XLSX.writeFile(workbook, `${fileStem}.xlsx`);
   };
 
   const exportPdf = () => {

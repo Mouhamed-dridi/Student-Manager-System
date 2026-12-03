@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import { writeSpreadsheetFile } from "@/lib/spreadsheet";
 import { t } from "@/lib/i18n";
 import {
   formatPaymentMethod,
@@ -23,7 +23,7 @@ export function exportPayments(payments: Payment[], currency: string): void {
     currency,
   ]);
 
-  const worksheet = XLSX.utils.aoa_to_sheet([
+  const worksheetRows = [
     [
       t("Student"),
       t("Date"),
@@ -35,9 +35,7 @@ export function exportPayments(payments: Payment[], currency: string): void {
       t("Currency"),
     ],
     ...rows,
-  ]);
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, "Payments");
+  ];
   const date = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(workbook, `payments-${date}.xlsx`);
+  writeSpreadsheetFile(`payments-${date}.xlsx`, "Payments", worksheetRows);
 }
