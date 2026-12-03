@@ -69,7 +69,8 @@ alter table if exists public.teachers
   add column if not exists location text,
   add column if not exists education text,
   add column if not exists program text,
-  add column if not exists training text;
+  add column if not exists training text,
+  add column if not exists avatar_url text;
 
 -- -------------------------------------------------------------- payments ---
 -- One row per recorded payment. Student details are not snapshotted here;
@@ -123,13 +124,41 @@ alter table if exists public.publications
   add column if not exists deleted_at timestamptz;
 
 -- ---------------------------------------------------------------- settings -
--- Operator-level SaaS settings as a simple key/value store.
+-- Legacy operator settings: a key/value store kept read-only for databases
+-- upgraded from an older build (it seeds center_settings on migration).
+-- New writes all go to the single-row center_settings table below.
 
 create table if not exists public.settings (
   key text primary key,
   value jsonb,
   updated_at timestamptz not null default now()
 );
+
+-- Single-row app configuration (id = 1): branding, language/theme, deployment
+-- parameters, license and the last-backup stamp. Read at boot by main.tsx and
+-- upserted as one row by Settings > Save. Mirrored for existing databases by
+-- supabase/center-settings-migration.sql.
+
+create table if not exists public.center_settings (
+  id integer primary key default 1 check (id = 1),
+  system_name text,
+  university_name text,
+  logo_url text,
+  language text default 'en' check (language in ('en', 'fr')),
+  dark_mode boolean not null default false,
+  academic_year text,
+  timezone text default 'Africa/Tunis',
+  currency text default 'TND',
+  session_timeout_minutes integer default 60,
+  license_key text,
+  license_plan text,
+  license_status text default 'inactive',
+  license_expires_at timestamptz,
+  last_backup_at timestamptz,
+  updated_at timestamptz not null default now()
+);
+
+insert into public.center_settings (id) values (1) on conflict (id) do nothing;
 
 -- ------------------------------------------------------------- attendance --
 -- Unified attendance log: one row per recorded presence. Each row is fully
@@ -284,31 +313,57 @@ grant execute on function public.reconcile_attendance_profiles() to anon, authen
 
 -- ------------------------------------------------------- absence billets ---
 -- Printable absence tickets ("billets d'absence"). A billet is a snapshot of
--- the attendance row it was generated from, so the archive keeps showing the
--- ticket that was handed out after the log row changes. `code` is the unique
--- verification code printed on the ticket. See
--- supabase/absence-billets-migration.sql for the patch applied to databases
--- created before this table existed.
+-- the attendance row it was generated from (student, class/branch, subject,
+-- teacher, date and time), so the archive keeps showing the ticket that was
+-- handed out after the log row changes. `billet_code` is the required unique
+-- ticket identifier and `verification_code` is the code printed on the sheet;
+-- the app writes the same value into both. Column names mirror the live table
+-- and the patch in supabase/absence-billets-migration.sql, which additionally
+-- backfills the older `code` / `program` / `training` / `course` revision.
 
 create table if not exists public.absence_billets (
   id uuid primary key default gen_random_uuid(),
+  -- No FK: the log row may be purged while the ticket is still archived.
   attendance_id uuid,
+  -- students.id for an individual target, null for a class-wide absence.
+  student_id uuid,
   student_name text not null,
   class_name text,
-  program text,
-  training text,
-  course text,
-  absence_date date,
+  -- Legacy display columns kept for older rows; the app does not write them.
+  class_branch text,
+  course_name text,
+  subject text,
+  teacher_name text,
+  absence_date date not null,
+  -- Display window ("08:00 - 10:00"); `absence_time` is the legacy twin.
+  time_slot text,
   absence_time text,
-  code text not null unique,
+  verification_code text,
+  billet_code text not null unique,
   created_at timestamptz not null default now()
 );
+
+-- Databases created before these columns existed skip the create above, so add
+-- them explicitly (same drift rule as the other tables in this file).
+alter table if exists public.absence_billets
+  add column if not exists student_id uuid,
+  add column if not exists class_branch text,
+  add column if not exists course_name text,
+  add column if not exists subject text,
+  add column if not exists teacher_name text,
+  add column if not exists absence_date date,
+  add column if not exists time_slot text,
+  add column if not exists verification_code text,
+  add column if not exists billet_code text;
 
 create index if not exists absence_billets_created_idx
   on public.absence_billets (created_at desc);
 
 create index if not exists absence_billets_student_idx
   on public.absence_billets (student_name);
+
+create unique index if not exists absence_billets_billet_code_key
+  on public.absence_billets (billet_code);
 
 -- ---------------------------------------------------------------- courses --
 -- Teacher-created schedule entries. Seeded demo courses live in the app code
@@ -326,7 +381,11 @@ create table if not exists public.courses (
   time_slot text,
   teacher_id uuid,
   thumbnail_url text,
-  published_at timestamptz
+  published_at timestamptz,
+  -- Material (matière) the course is taught under, e.g. 'ERP Consulting'.
+  -- `title` is the course itself; the student Cours filter groups by this.
+  -- Optional on legacy rows (see supabase/course-subject-migration.sql).
+  subject text
 );
 
 -- Course description shown on teacher/student course cards (idempotent for
@@ -340,6 +399,12 @@ alter table if exists public.courses
 -- this block hasn't been run yet.
 alter table if exists public.courses
   add column if not exists materials jsonb;
+
+-- Exact branch_materials row the course is filed under. The student Cours filter
+-- groups by this clean reference instead of guessing from titles or attachment
+-- payloads (see supabase/courses-material-id-migration.sql for the FK).
+alter table if exists public.courses
+  add column if not exists material_id uuid;
 
 -- Coursera-style course detail metadata, all optional so existing course rows
 -- stay valid. NOTE: these names and types match the columns already deployed in
@@ -428,6 +493,7 @@ create table if not exists public.events (
   organizers uuid[] not null default '{}',
   members uuid[] not null default '{}',
   cover_url text,
+  registration_url text,
   is_deleted boolean not null default false,
   deleted_at timestamptz,
   created_at timestamptz not null default now()
@@ -478,6 +544,10 @@ alter table public.events
 alter table public.events
   add column if not exists location text;
 
+-- Optional external registration form URL from the event creator.
+alter table public.events
+  add column if not exists registration_url text;
+
 -- ------------------------------------------ Storage: course media buckets ---
 -- Course media lives in Supabase Storage, not in the database, split by media
 -- type so each kind of file is served from its own bucket:
@@ -486,9 +556,11 @@ alter table public.events
 --   cours-PDF    -> PDF course materials
 --   cours-videos -> video course materials
 --   event-covers -> event / publication cover images (admin Events page)
---   university-logo -> the university logo uploaded in Settings > General and
---                       rendered on the login card; only the public URL is
---                       stored in the settings table (key 'logo_url').
+--   university-logo -> legacy university logo bucket; older absolute URLs keep
+--                       working.
+--   Logo             -> the center logo uploaded in Settings > General (bucket
+--                       ids are case-sensitive); only the public URL is stored
+--                       in center_settings.logo_url.
 --   exam         -> PDF attachments for exams (teacher Exams & Notes page);
 --                       exams.attachment_url stores the public URL.
 --
@@ -513,6 +585,7 @@ values
   ('cours-videos', 'cours-videos', true),
   ('event-covers', 'event-covers', true),
   ('university-logo', 'university-logo', true),
+  ('Logo', 'Logo', true),
   ('exam', 'exam', true)
 on conflict (id) do update set public = excluded.public;
 
@@ -522,7 +595,7 @@ do $$
 declare
   b text;
 begin
-  foreach b in array array['cours', 'cours-covers', 'cours-PDF', 'cours-videos', 'event-covers', 'university-logo', 'exam'] loop
+  foreach b in array array['cours', 'cours-covers', 'cours-PDF', 'cours-videos', 'event-covers', 'university-logo', 'Logo', 'exam'] loop
     execute format('drop policy if exists %I on storage.objects', b || ' read anon');
     execute format(
       'create policy %I on storage.objects for select to anon using (bucket_id = %L)',
@@ -548,12 +621,18 @@ end $$;
 -- ------------------------------------------------------------------ exams --
 -- Owned by the teacher who created them. `program`/`training` are legacy
 -- snapshots kept for old rows; exams are identified by type + duration now.
+-- The class picker (supabase/exams-class-migration.sql) also stores the chosen
+-- branch and its FK snapshots plus the matière tag.
 
 create table if not exists public.exams (
   id uuid primary key default gen_random_uuid(),
   teacher_id uuid,
   program text,
   training text,
+  branch_id uuid,
+  program_id uuid,
+  training_id uuid,
+  subject text,
   title text not null,
   date date,
   type text,
@@ -565,12 +644,18 @@ create table if not exists public.exams (
   created_at timestamptz not null default now()
 );
 
--- Exam attachments and the semester were added after the table shipped: keep
--- existing live databases in sync (CREATE TABLE IF NOT EXISTS will not add
--- the columns). `semester` is plain text ('Semester 1' | 'Semester 2').
+-- Exam attachments, the semester and the class scope were added after the
+-- table shipped: keep existing live databases in sync (CREATE TABLE IF NOT
+-- EXISTS will not add the columns). `semester` is plain text
+-- ('Semester 1' | 'Semester 2'); the class columns are optional to the app and
+-- only written when they exist.
 alter table public.exams
   add column if not exists attachment_url text,
-  add column if not exists semester text;
+  add column if not exists semester text,
+  add column if not exists branch_id uuid,
+  add column if not exists program_id uuid,
+  add column if not exists training_id uuid,
+  add column if not exists subject text;
 
 create table if not exists public.grades (
   id uuid primary key default gen_random_uuid(),
@@ -630,6 +715,11 @@ create table if not exists public.planning (
   -- session's lead teacher; this array adds the panel (supervisor, president,
   -- examiner). NULL on every other session kind.
   jury_teacher_ids uuid[],
+  -- Microsoft Teams join link, only set on an Online session.
+  meeting_url text,
+  -- Exam kind typed by the teacher when it is not one of the fixed session
+  -- types ("Rattrapage"); session_type stays 'Exam' for such rows.
+  custom_session_type text,
   created_at timestamptz not null default now()
 );
 
@@ -639,7 +729,9 @@ alter table if exists public.planning
   add column if not exists training_id uuid references public.trainings(id),
   add column if not exists room_name text,
   add column if not exists notes text,
-  add column if not exists jury_teacher_ids uuid[];
+  add column if not exists jury_teacher_ids uuid[],
+  add column if not exists meeting_url text,
+  add column if not exists custom_session_type text;
 
 -- An older planning table was constrained to the four original session types,
 -- which refuses the exam (DS, TP, TD, Principale, SYNTHESE) and PFE kinds.
@@ -724,7 +816,7 @@ declare
 begin
   foreach t in array array[
     'students', 'teachers', 'courses', 'publications', 'course_reviews', 'events',
-    'quizzes', 'quiz_responses'
+    'quizzes', 'quiz_responses', 'center_settings'
   ]
   loop
     begin
@@ -748,7 +840,7 @@ begin
     'students', 'teachers', 'payments', 'attendance', 'courses',
     'exams', 'grades', 'publications', 'planning', 'settings',
     'course_reviews', 'events', 'quizzes', 'quiz_responses',
-    'absence_billets'
+    'absence_billets', 'center_settings'
   ]
   loop
     execute format('alter table public.%I enable row level security', t);

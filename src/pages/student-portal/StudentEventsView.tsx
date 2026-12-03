@@ -1,24 +1,25 @@
 import { useEffect, useState } from "react";
-import { Gift, ImagePlus, MapPin, Ticket } from "lucide-react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Ticket } from "lucide-react";
 import { DataError, DataLoading } from "@/components/DataState";
 import { errorMessage, listEvents, type AppEvent } from "@/lib/api";
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
-import {
-  formatDateRange,
-  formatGift,
-  formatTime,
-} from "@/pages/events/eventFormat";
+import { useI18n } from "@/lib/i18n";
+import { EventCardGrid } from "@/pages/events/EventCard";
+import EventDetailsModal from "@/pages/events/EventDetailsModal";
 
 // Student view of the events the operator publishes (hackathons, new trainings,
 // certifications…). Read-only: joining an event stays a teacher-portal action
-// (`events.attendees`), so the cards only show what is scheduled.
+// (`events.attendees`), so the cards open the shared details dialog without an
+// RSVP action.
 //
-// All colours come from shadcn tokens (bg-card, text-muted-foreground, …) so the
-// grid follows the shared dark-mode setting without a second style sheet.
+// The card grid and the dialog are shared with the teacher portal
+// (EventCard.tsx / EventDetailsModal.tsx) so both portals stay identical.
 export default function StudentEventsView() {
   const [events, setEvents] = useState<AppEvent[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The clicked card; `null` keeps the details dialog closed.
+  const [openEvent, setOpenEvent] = useState<AppEvent | null>(null);
+  const { t } = useI18n();
 
   useEffect(() => {
     listEvents()
@@ -44,89 +45,42 @@ export default function StudentEventsView() {
     <div>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-2xl font-semibold">Events</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Hackathons, trainings and ceremonies published by the school.
+          <h2 className="text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+            {t("Events")}
+          </h2>
+          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            {t(
+              "Hackathons, trainings and ceremonies published by the school.",
+            )}
           </p>
         </div>
-        <span className="text-sm text-muted-foreground">
-          {events === null
-            ? ""
-            : `${events.length} event${events.length === 1 ? "" : "s"}`}
-        </span>
+        {events !== null && (
+          <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-medium text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
+            {t(events.length === 1 ? "{count} event" : "{count} events", {
+              count: events.length,
+            })}
+          </span>
+        )}
       </div>
 
       <div className="mt-4">
         {error ? (
           <DataError message={error} />
         ) : events === null ? (
-          <DataLoading label="Loading events…" />
+          <DataLoading label={t("Loading events…")} />
         ) : events.length === 0 ? (
-          <div className="rounded-lg border border-dashed p-8 text-center">
-            <Ticket className="mx-auto h-6 w-6 text-muted-foreground" />
-            <p className="mt-2 text-sm text-muted-foreground">
-              No event has been published yet.
+          <div className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50/60 p-8 text-center dark:border-zinc-800 dark:bg-zinc-900/30">
+            <Ticket className="mx-auto h-6 w-6 text-zinc-400 dark:text-zinc-500" />
+            <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+              {t("No event has been published yet.")}
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {events.map((event) => {
-              const gifts = formatGift(event.giftsAwards);
-              const schedule = formatDateRange(event.startsOn, event.endsOn);
-              const time = formatTime(event.eventTime);
-              return (
-                <Card key={event.id} className="flex flex-col pt-0">
-                  <div className="relative aspect-video w-full shrink-0 bg-muted">
-                    {event.coverUrl ? (
-                      <img
-                        src={event.coverUrl}
-                        alt=""
-                        loading="lazy"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full items-center justify-center text-muted-foreground">
-                        <ImagePlus className="h-6 w-6" />
-                      </div>
-                    )}
-                    {event.type ? (
-                      <span className="absolute top-2 left-2 rounded-full bg-background/90 px-2 py-0.5 text-xs font-medium text-foreground shadow-sm backdrop-blur">
-                        {event.type}
-                      </span>
-                    ) : null}
-                  </div>
-
-                  <CardHeader>
-                    <CardTitle className="line-clamp-2">{event.title}</CardTitle>
-                    <p className="text-sm font-medium text-foreground">
-                      {schedule}
-                      {time && time !== "—" ? ` · ${time}` : ""}
-                    </p>
-                  </CardHeader>
-
-                  <CardContent className="flex-1 space-y-2">
-                    <p className="line-clamp-3 text-sm text-muted-foreground">
-                      {event.description || "No description provided."}
-                    </p>
-                    {gifts ? (
-                      <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-                        <Gift className="mt-px h-3.5 w-3.5 shrink-0" />
-                        <span className="line-clamp-2">{gifts}</span>
-                      </p>
-                    ) : null}
-                    {event.location?.trim() ? (
-                      <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-                        <MapPin className="mt-px h-3.5 w-3.5 shrink-0" />
-                        <span className="line-clamp-2">{event.location}</span>
-                      </p>
-                    ) : null}
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
+          <EventCardGrid events={events} onOpen={setOpenEvent} />
         )}
       </div>
+
+      <EventDetailsModal event={openEvent} onClose={() => setOpenEvent(null)} />
     </div>
   );
 }

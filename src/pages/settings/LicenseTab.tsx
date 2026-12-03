@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react";
 import {
-  Check,
   CheckCircle2,
-  Copy,
+  KeyRound,
   Mail,
   Phone,
-  RefreshCw,
+  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -20,17 +19,16 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { APP_NAME, APP_SHORT_NAME } from "@/lib/appInfo";
+import { APP_SHORT_NAME } from "@/lib/appInfo";
+import { useI18n } from "@/lib/i18n";
 import {
-  DEFAULT_LICENSE_TOKEN,
-  LICENSE_TERM_MONTHS,
+  LICENSE_KEY_PLACEHOLDER,
   SUPPORT_EMAIL,
   SUPPORT_PHONE,
   formatLicenseDate,
   licenseDaysRemaining,
-  licenseExpiry,
-  licenseStatus,
-  licenseTermStart,
+  licensePlanDays,
+  maskLicenseKey,
 } from "@/lib/license";
 
 interface SupportChannel {
@@ -56,6 +54,29 @@ const SUPPORT_CHANNELS: SupportChannel[] = [
   },
 ];
 
+/** Re-renders once a minute so the remaining-days counter stays honest. */
+function useMinuteTick(): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+  return now;
+}
+
+function StatusPill({ active, label }: { active: boolean; label: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-300 bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+      {active ? (
+        <CheckCircle2 className="h-3.5 w-3.5" />
+      ) : (
+        <XCircle className="h-3.5 w-3.5" />
+      )}
+      {label}
+    </span>
+  );
+}
+
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-4">
@@ -66,140 +87,168 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 }
 
 interface LicenseTabProps {
-  activatedAt?: string;
-  /** The token currently activated; falls back to the default pool entry. */
-  token?: string;
-  saving: boolean;
-  renewing: boolean;
-  onSave: () => void;
-  /** Opens the license-token dialog owned by the settings page. */
-  onRenew: () => void;
+  plan: string;
+  status: string;
+  licenseKey: string;
+  /** ISO timestamp of `license_expires_at`. */
+  expiresAt: string;
+  /** True while an activation is in flight. */
+  activating: boolean;
+  /** Rejected-key message shown above the activation action. */
+  error: string | null;
+  /** Resolves true once the key was saved, so the input can clear itself. */
+  onActivate: (key: string) => Promise<boolean>;
 }
 
+/**
+ * License columns of `center_settings` row id = 1 (read-only) plus the one
+ * write this tab owns: activating a key. The three term cards double as a
+ * picker for the prefix expected in the input.
+ */
 export function LicenseTab({
-  activatedAt,
-  token,
-  saving,
-  renewing,
-  onSave,
-  onRenew,
+  plan,
+  status,
+  licenseKey,
+  expiresAt,
+  activating,
+  error,
+  onActivate,
 }: LicenseTabProps) {
-  const activeToken = token ?? DEFAULT_LICENSE_TOKEN;
-  const isActive = licenseStatus(activatedAt) === "active";
-  const daysRemaining = licenseDaysRemaining(activatedAt);
-  const [copied, setCopied] = useState(false);
+  const { t } = useI18n();
+  const [newKey, setNewKey] = useState("");
+  const now = useMinuteTick();
 
-  // The token is also shown as text, so a blocked clipboard (insecure origin or
-  // a denied permission) is not fatal — the operator can select it manually.
-  const handleCopyToken = async () => {
-    try {
-      await navigator.clipboard.writeText(activeToken);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+  const expiresDate = expiresAt ? new Date(expiresAt) : null;
+  const validExpiry =
+    expiresDate && !Number.isNaN(expiresDate.getTime()) ? expiresDate : null;
+  const daysRemaining = licenseDaysRemaining(expiresAt, now);
+  const isActive = daysRemaining > 0;
+  const storedStatus = status.trim().toLowerCase();
+  const statusLabel = isActive
+    ? "Active"
+    : validExpiry || storedStatus === "expired"
+      ? "Expired"
+      : "Inactive";
+
+  const planDays = licensePlanDays(plan);
+  const progress =
+    planDays > 0 ? Math.min(100, Math.round((daysRemaining / planDays) * 100)) : 0;
+
+  const submitKey = async () => {
+    const key = newKey.trim();
+    if (!key || activating) return;
+    if (await onActivate(key)) setNewKey("");
   };
 
-  useEffect(() => {
-    if (!copied) return;
-    const timeout = window.setTimeout(() => setCopied(false), 2000);
-    return () => window.clearTimeout(timeout);
-  }, [copied]);
-
-  const remainingLabel = !isActive
-    ? "Renew to continue"
-    : daysRemaining === 1
-      ? "1 day remaining"
-      : `${daysRemaining} days remaining`;
-
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>License</CardTitle>
-        <CardDescription>
-          Subscription status for this {APP_SHORT_NAME} deployment.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p className="text-sm text-muted-foreground">SaaS Status</p>
-            <span
-              className={
-                isActive
-                  ? "mt-1 inline-flex items-center gap-1.5 rounded-full border border-green-500/30 bg-green-500/10 px-2.5 py-1 text-sm font-medium text-green-700 dark:text-green-400"
-                  : "mt-1 inline-flex items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-sm font-medium text-destructive"
-              }
-            >
-              {isActive ? (
-                <CheckCircle2 className="h-4 w-4" />
-              ) : (
-                <XCircle className="h-4 w-4" />
-              )}
-              {isActive ? "Active" : "Expired"}
-            </span>
+    <div className="space-y-4">
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <ShieldCheck className="h-5 w-5" />
+            {t("License")}
+          </CardTitle>
+          <CardDescription>
+            Subscription status for this {APP_SHORT_NAME} deployment.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                  {t("Active plan")}
+                </p>
+                <p className="text-lg font-semibold">
+                  {plan.trim() || t("No plan")}
+                </p>
+              </div>
+              <StatusPill active={isActive} label={statusLabel} />
+            </div>
+
+            <Separator className="my-4" />
+
+            <div className="flex items-end justify-between gap-4">
+              <div>
+                <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                  {t("Days remaining")}
+                </p>
+                <p className="text-3xl font-semibold tabular-nums leading-none">
+                  {daysRemaining}
+                </p>
+              </div>
+              <div className="text-right">
+                <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                  {t("Expires")}
+                </p>
+                <p className="text-sm font-medium">
+                  {validExpiry ? formatLicenseDate(validExpiry) : t("Not activated")}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
+              <div
+                className="h-full rounded-full bg-zinc-900 transition-[width] duration-500 dark:bg-zinc-100"
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+
+            <Separator className="my-4" />
+
+            <InfoRow label={t("License key")} value={maskLicenseKey(licenseKey)} />
           </div>
-          <p className="text-xs text-muted-foreground">
-            {APP_NAME} · {LICENSE_TERM_MONTHS}-month term
-          </p>
-        </div>
-
-        <Separator />
-
-        <div className="space-y-3">
-          <InfoRow
-            label="Term started"
-            value={formatLicenseDate(licenseTermStart(activatedAt))}
-          />
-          <InfoRow
-            label="Expiration date"
-            value={formatLicenseDate(licenseExpiry(activatedAt))}
-          />
-          <InfoRow label="Remaining" value={remainingLabel} />
-
-          <Separator />
 
           <div className="space-y-2">
-            <Label htmlFor="active-license-token">License Token</Label>
-            <div className="flex items-center gap-2">
+            <Label htmlFor="new-license-key">{t("Activate a new key")}</Label>
+            <div className="flex flex-wrap items-center gap-2">
               <Input
-                id="active-license-token"
-                readOnly
-                value={activeToken}
-                className="font-mono"
-                onFocus={(e) => e.currentTarget.select()}
+                id="new-license-key"
+                value={newKey}
+                onChange={(e) => setNewKey(e.target.value.toUpperCase())}
+                placeholder={LICENSE_KEY_PLACEHOLDER}
+                className="min-w-0 flex-1 font-mono uppercase"
+                spellCheck={false}
+                autoComplete="off"
+                disabled={activating}
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  e.preventDefault();
+                  void submitKey();
+                }}
               />
               <Button
                 type="button"
-                variant="outline"
-                onClick={handleCopyToken}
-                className="shrink-0"
+                disabled={activating || newKey.trim() === ""}
+                onClick={() => void submitKey()}
               >
-                {copied ? (
-                  <Check className="h-4 w-4 text-green-600 dark:text-green-400" />
-                ) : (
-                  <Copy className="h-4 w-4" />
-                )}
-                {copied ? "Copied" : "Copy"}
+                <KeyRound className="h-4 w-4" />
+                {activating ? t("Activating…") : t("Activate License")}
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
-              The key currently activated on this deployment. Quote it when
-              contacting {APP_SHORT_NAME} support.
+              {t(
+                "Keys look like M-XXXX-XXXX-XXXX-XXXX-XXXX (four or five groups). Activating restarts the term from today and updates the plan, status and expiration date on this center.",
+              )}
             </p>
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
           </div>
-        </div>
+        </CardContent>
+      </Card>
 
-        <Separator />
-
-        <div className="space-y-3">
-          <div>
-            <p className="text-sm font-medium">Support Channels</p>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              Reach the {APP_SHORT_NAME} team for billing, renewal or
-              installation questions.
-            </p>
-          </div>
+      <Card>
+        <CardHeader>
+          <CardTitle>Support Channels</CardTitle>
+          <CardDescription>
+            Reach the {APP_SHORT_NAME} team for billing, renewal or installation
+            questions.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
           <div className="grid gap-3 sm:grid-cols-2">
             {SUPPORT_CHANNELS.map((channel) => (
               <a
@@ -221,37 +270,8 @@ export function LicenseTab({
               </a>
             ))}
           </div>
-        </div>
-
-        <Separator />
-
-        <div className="flex flex-wrap items-center justify-end gap-3">
-          <p className="mr-auto text-xs text-muted-foreground">
-            Renewing restarts the {LICENSE_TERM_MONTHS}-month term from today.
-          </p>
-          <Button
-            type="button"
-            variant="outline"
-            size="lg"
-            disabled={saving || renewing}
-            onClick={onSave}
-          >
-            {saving ? "Saving…" : "Save Settings"}
-          </Button>
-          <Button
-            type="button"
-            size="lg"
-            disabled={renewing}
-            onClick={onRenew}
-            className="bg-green-600 text-white hover:bg-green-700 focus-visible:ring-green-600/50 dark:hover:bg-green-500"
-          >
-            <RefreshCw
-              className={renewing ? "h-4 w-4 animate-spin" : "h-4 w-4"}
-            />
-            {renewing ? "Renewing…" : "Renew License"}
-          </Button>
-        </div>
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+    </div>
   );
 }

@@ -24,8 +24,10 @@ import { parseStudentFile, type ImportResult } from "./importStudents";
 import { exportStudents } from "./exportStudents";
 import StudentImportPreview from "./StudentImportPreview";
 import StudentListView from "./StudentListView";
+import { useT } from "@/lib/i18n";
 
 export default function StudentsPage() {
+  const t = useT();
   const [students, setStudents] = useState<Student[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("list");
@@ -70,7 +72,7 @@ export default function StudentsPage() {
   useNestedView(
     profile !== null,
     "student-profile",
-    "Student profile",
+    t("Student profile"),
     () => setProfile(null),
   );
 
@@ -131,7 +133,7 @@ export default function StudentsPage() {
     if (result.students.length === 0) {
       setPendingImport(null);
       setActiveTab("list");
-      setImportSummary("No valid rows found in the selected file.");
+      setImportSummary(t("No valid rows found in the selected file."));
       return;
     }
     setPendingImport(result);
@@ -154,21 +156,33 @@ export default function StudentsPage() {
       await refresh();
 
       const parts: string[] = [
-        `Imported ${summary.added} student${summary.added === 1 ? "" : "s"}`,
+        summary.added === 1
+          ? t("Imported 1 student")
+          : t("Imported {count} students", { count: summary.added }),
       ];
       if (summary.updated > 0) {
         parts.push(
-          `updated ${summary.updated} existing record${summary.updated === 1 ? "" : "s"}`,
+          summary.updated === 1
+            ? t("updated 1 existing record")
+            : t("updated {count} existing records", {
+                count: summary.updated,
+              }),
         );
       }
       if (summary.skipped > 0) {
         parts.push(
-          `skipped ${summary.skipped} duplicate${summary.skipped === 1 ? "" : "s"}`,
+          summary.skipped === 1
+            ? t("skipped 1 duplicate")
+            : t("skipped {count} duplicates", { count: summary.skipped }),
         );
       }
       if (invalid > 0) {
         parts.push(
-          `skipped ${invalid} row${invalid === 1 ? "" : "s"} with missing or invalid data`,
+          invalid === 1
+            ? t("skipped 1 row with missing or invalid data")
+            : t("skipped {count} rows with missing or invalid data", {
+                count: invalid,
+              }),
         );
       }
       setImportSummary(parts.join(", ") + ".");
@@ -214,20 +228,21 @@ export default function StudentsPage() {
         }}
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-2xl font-semibold">Students</h2>
+          <h2 className="text-2xl font-semibold">{t("Students")}</h2>
           <div className="flex items-center gap-2">
             <SegmentedTabsList>
-              <SegmentedTabsTrigger value="list">Student List</SegmentedTabsTrigger>
+              <SegmentedTabsTrigger value="list">{t("Student List")}</SegmentedTabsTrigger>
               <SegmentedTabsTrigger value="add" onClick={handleAddNew}>
-                Add Student
+                {t("Add Student")}
               </SegmentedTabsTrigger>
             </SegmentedTabsList>
             <Button
               variant="outline"
               onClick={() => fileInputRef.current?.click()}
+              className="border-zinc-200 bg-zinc-100/80 text-zinc-700 hover:bg-zinc-200/80 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
             >
               <Upload className="h-4 w-4" />
-              Import Excel
+              {t("Import Excel")}
             </Button>
             <Button
               variant="outline"
@@ -235,9 +250,10 @@ export default function StudentsPage() {
                 if (students && students.length > 0) exportStudents(students);
               }}
               disabled={!students || students.length === 0}
+              className="border-zinc-200 bg-zinc-100/80 text-zinc-700 hover:bg-zinc-200/80 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
             >
               <Download className="h-4 w-4" />
-              Export Excel
+              {t("Export Excel")}
             </Button>
             <input
               ref={fileInputRef}
@@ -257,7 +273,7 @@ export default function StudentsPage() {
             </p>
           )}
           {students === null ? (
-            <DataLoading label="Loading students…" />
+            <DataLoading label={t("Loading students…")} />
           ) : (
             <StudentListView
               students={students}

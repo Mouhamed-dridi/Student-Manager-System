@@ -1,18 +1,25 @@
+// Operator broadcast composer (the `publications` table). The published feed
+// now lives in the News Center (`NewsCenterPage`), so this page is a single
+// centered compose card. Messages are recorded, not delivered.
+//
+// All copy goes through `useI18n()`; new English strings are added to the
+// FRENCH map in `src/lib/i18n.ts`.
+
 import { useEffect, useState } from "react";
-import { CheckCircle2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Info,
+  Send,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { errorMessage, insertPublication } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import {
   NOTIFICATION_TYPE_LABELS,
   RECIPIENT_LABELS,
@@ -23,7 +30,24 @@ import type {
   RecipientType,
 } from "@/pages/publications/publicationTypes";
 
+const NOTIFICATION_TYPES = Object.keys(
+  NOTIFICATION_TYPE_LABELS,
+) as NotificationType[];
+const RECIPIENT_TYPES = Object.keys(RECIPIENT_LABELS) as RecipientType[];
+const MESSAGE_LIMIT = 600;
+
+const FIELD_CLASS =
+  "h-10 rounded-lg border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/50";
+
+const TYPE_ICONS = {
+  urgent: AlertCircle,
+  warning: AlertTriangle,
+  info: Info,
+} satisfies Record<NotificationType, typeof Info>;
+
 export default function PublicationsPage() {
+  const { t } = useI18n();
+
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
   const [recipients, setRecipients] = useState<RecipientType[]>([]);
@@ -31,6 +55,7 @@ export default function PublicationsPage() {
     useState<NotificationType>("info");
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [publishing, setPublishing] = useState(false);
 
   useEffect(() => {
     if (!successMessage) return;
@@ -38,19 +63,27 @@ export default function PublicationsPage() {
     return () => window.clearTimeout(timeout);
   }, [successMessage]);
 
-  const toggleValue = <T,>(list: T[], value: T, checked: boolean): T[] =>
-    checked ? [...list, value] : list.filter((v) => v !== value);
+  const allRecipientsSelected = recipients.length === RECIPIENT_TYPES.length;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const toggleRecipient = (value: RecipientType) => {
+    setRecipients((prev) =>
+      prev.includes(value)
+        ? prev.filter((item) => item !== value)
+        : [...prev, value],
+    );
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (publishing) return;
     setError(null);
 
     if (!title.trim() || !message.trim()) {
-      setError("Please fill in the title and message.");
+      setError(t("Please fill in the title and message."));
       return;
     }
     if (recipients.length === 0) {
-      setError("Select at least one recipient.");
+      setError(t("Select at least one recipient."));
       return;
     }
 
@@ -63,112 +96,164 @@ export default function PublicationsPage() {
       type: notificationType,
     };
 
+    setPublishing(true);
     try {
       await insertPublication(publication);
       setTitle("");
       setMessage("");
       setRecipients([]);
       setNotificationType("info");
-
-      const recipientNames = publication.recipients
-        .map((r) => RECIPIENT_LABELS[r])
+      const names = publication.recipients
+        .map((r) => t(RECIPIENT_LABELS[r]))
         .join(", ");
-      setSuccessMessage(`Announcement published to ${recipientNames}.`);
+      setSuccessMessage(
+        t("Announcement published to {recipients}.", { recipients: names }),
+      );
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setPublishing(false);
     }
   };
 
   return (
     <div>
-      <h2 className="text-2xl font-semibold">Publications</h2>
+      <h2 className="text-2xl font-semibold">{t("Publications")}</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {t(
+          "Create a publication to send to teachers and/or students. Messages are recorded but not actually delivered.",
+        )}
+      </p>
 
-      {successMessage && (
-        <div className="mt-4 flex items-center gap-2 rounded-lg border border-green-500/30 bg-green-500/10 px-3 py-2 text-sm text-green-700 dark:text-green-400">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          {successMessage}
-        </div>
-      )}
+      <div className="mx-auto mt-6 max-w-3xl">
+        {/* ------------------------------------------------------- composer */}
+        <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-950">
+          <h3 className="text-base font-semibold">{t("New Announcement")}</h3>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t("Publish an update to the people who need it.")}
+          </p>
 
-      <Card className="mt-4 max-w-2xl">
-        <CardHeader>
-          <CardTitle>New Announcement</CardTitle>
-          <CardDescription>
-            Create a publication to send to teachers and/or students. Messages
-            are recorded but not actually delivered.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="title">Title</Label>
+          <form onSubmit={handleSubmit} className="mt-5 space-y-5">
+            <div className="space-y-1.5">
+              <Label htmlFor="publication-title">{t("Title")}</Label>
               <Input
-                id="title"
-                placeholder="Enter announcement title"
+                id="publication-title"
+                placeholder={t("Enter announcement title")}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+                className={FIELD_CLASS}
               />
             </div>
 
-            <div className="space-y-2">
-              <Label htmlFor="message">Message</Label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="publication-message">{t("Message")}</Label>
+                <span className="text-xs tabular-nums text-muted-foreground">
+                  {message.length}/{MESSAGE_LIMIT}
+                </span>
+              </div>
               <Textarea
-                id="message"
-                placeholder="Enter your message"
+                id="publication-message"
+                placeholder={t("Enter your message")}
                 rows={5}
+                maxLength={MESSAGE_LIMIT}
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
+                className="rounded-lg border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/50"
               />
             </div>
 
             <div className="space-y-2">
-              <Label>Notification Type</Label>
-              <div className="flex flex-wrap gap-6">
-                {(Object.keys(NOTIFICATION_TYPE_LABELS) as NotificationType[]).map(
-                  (t) => (
-                    <label key={t} className="flex items-center gap-2 text-sm">
-                      <input
-                        type="radio"
-                        name="notification-type"
-                        value={t}
-                        checked={notificationType === t}
-                        onChange={() => setNotificationType(t)}
-                        className="h-4 w-4 accent-primary"
-                      />
-                      {NOTIFICATION_TYPE_LABELS[t]}
-                    </label>
-                  )
-                )}
+              <Label>{t("Notification Type")}</Label>
+              <div className="grid grid-cols-3 gap-2">
+                {NOTIFICATION_TYPES.map((type) => {
+                  const Icon = TYPE_ICONS[type];
+                  const active = notificationType === type;
+                  return (
+                    <button
+                      key={type}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setNotificationType(type)}
+                      className={`flex h-10 items-center justify-center gap-2 rounded-lg border px-2 text-xs font-medium transition-colors ${
+                        active
+                          ? "border-transparent bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
+                          : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {t(NOTIFICATION_TYPE_LABELS[type])}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
             <div className="space-y-2">
-              <Label>Recipients</Label>
-              <div className="flex gap-6">
-                {(Object.keys(RECIPIENT_LABELS) as RecipientType[]).map(
-                  (r) => (
-                    <label key={r} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={recipients.includes(r)}
-                        onCheckedChange={(checked) =>
-                          setRecipients((prev) =>
-                            toggleValue(prev, r, checked === true)
-                          )
-                        }
-                      />
-                      {RECIPIENT_LABELS[r]}
-                    </label>
-                  )
-                )}
+              <Label>{t("Recipients")}</Label>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  aria-pressed={allRecipientsSelected}
+                  onClick={() =>
+                    setRecipients(
+                      allRecipientsSelected ? [] : [...RECIPIENT_TYPES],
+                    )
+                  }
+                  className={`flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                    allRecipientsSelected
+                      ? "border-transparent bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
+                      : "border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                  }`}
+                >
+                  {allRecipientsSelected ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : null}
+                  {t("All")}
+                </button>
+                {RECIPIENT_TYPES.map((recipient) => {
+                  const active = recipients.includes(recipient);
+                  return (
+                    <button
+                      key={recipient}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => toggleRecipient(recipient)}
+                      className={`flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors ${
+                        active
+                          ? "border-transparent bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
+                          : "border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                      }`}
+                    >
+                      {active ? <Check className="h-3.5 w-3.5" /> : null}
+                      {t(RECIPIENT_LABELS[recipient])}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
             {error && <p className="text-sm text-destructive">{error}</p>}
+            {successMessage && (
+              <p className="flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                {successMessage}
+              </p>
+            )}
 
-            <Button type="submit">Publish Announcement</Button>
+            <Button
+              type="submit"
+              disabled={publishing}
+              className="h-10 w-full rounded-lg border-transparent bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
+            >
+              <Send className="mr-2 h-4 w-4" />
+              {publishing ? t("Publishing…") : t("Publish Announcement")}
+            </Button>
           </form>
-        </CardContent>
-      </Card>
+        </section>
+      </div>
     </div>
   );
 }

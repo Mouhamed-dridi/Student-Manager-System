@@ -1,6 +1,10 @@
-// Presentation helpers shared by the event form and the event history page.
-// Kept in one place so a partner link renders identically in the form's
-// dynamic list and in the history table.
+// Presentation helpers shared by the event form, the event history page and
+// the cards/detail dialog both portals render. Kept in one place so a partner
+// link or a gift label renders identically everywhere.
+
+import { formatPersonName } from "@/lib/format";
+import type { Translate } from "@/lib/i18n";
+import type { AppEvent } from "@/lib/api";
 
 /**
  * The gift categories offered by the event creator. Several can be picked at
@@ -37,7 +41,12 @@ export function formatGift(value: string): string {
 
 /** A partner entry is a link; anything else is treated as plain text. */
 export function asLink(value: string): string | null {
-  return /^https?:\/\/\S+$/i.test(value) ? value : null;
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) && url.hostname ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -45,18 +54,24 @@ export function asLink(value: string): string | null {
  * midnight by `new Date()`, which renders as the *previous* day in a
  * negative-offset timezone, so the parts are built into a local date instead.
  */
-export function formatDay(value: string): string {
+export function formatDay(value: string, locale?: string): string {
   if (!value) return "—";
   const [y, m, d] = value.split("-").map(Number);
   if (!y || !m || !d) return value;
-  return new Date(y, m - 1, d).toLocaleDateString();
+  return new Date(y, m - 1, d).toLocaleDateString(locale);
 }
 
-/** One 24h "HH:mm" clock value rendered in the visitor's locale. */
-function formatClock(hours: string, minutes: string): string {
+/**
+ * One 24h "HH:mm" clock value rendered in the given locale. Passing no locale
+ * keeps the browser default, which is what the non-i18n screens expect.
+ */
+function formatClock(hours: string, minutes: string, locale?: string): string {
   const date = new Date();
   date.setHours(Number(hours), Number(minutes), 0, 0);
-  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return date.toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 /**
@@ -67,15 +82,15 @@ function formatClock(hours: string, minutes: string): string {
  * single `"HH:mm"`. Both are read here, so the history table and the teacher
  * detail page render the window instead of "Invalid Date".
  */
-export function formatTime(value: string): string {
+export function formatTime(value: string, locale?: string): string {
   if (!value) return "—";
   const match = value.match(
     /(\d{1,2}):(\d{2})(?:\s*[-–]\s*(\d{1,2}):(\d{2}))?/,
   );
   if (!match) return value;
-  const start = formatClock(match[1], match[2]);
+  const start = formatClock(match[1], match[2], locale);
   if (!match[3] || !match[4]) return start;
-  return `${start} – ${formatClock(match[3], match[4])}`;
+  return `${start} – ${formatClock(match[3], match[4], locale)}`;
 }
 
 /** Splits the stored `event_time` text back into the form's three fields. */
@@ -111,8 +126,61 @@ export function composeEventTime(
 }
 
 /** "start – end", collapsing to a single day when both are the same. */
-export function formatDateRange(startsOn: string, endsOn: string): string {
-  const start = formatDay(startsOn);
+export function formatDateRange(
+  startsOn: string,
+  endsOn: string,
+  locale?: string,
+): string {
+  const start = formatDay(startsOn, locale);
   if (!endsOn || endsOn === startsOn) return start;
-  return `${start} – ${formatDay(endsOn)}`;
+  return `${start} – ${formatDay(endsOn, locale)}`;
+}
+
+/**
+ * `events.type` is free text with no CHECK, so the known creator options get a
+ * dictionary key while anything else keeps its stored shape.
+ */
+const EVENT_TYPE_KEYS: Record<string, string> = {
+  event: "Event",
+  workshop: "Workshop",
+  hackathon: "Hackathon",
+  talks: "Talks",
+  publication: "Publication",
+  "new training": "New Training",
+  certification: "Certification",
+};
+
+/** Localized label for a stored event type ("talks" → "Conférence"). */
+export function eventTypeLabel(
+  type: string | null | undefined,
+  translate: Translate,
+): string {
+  const raw = (type ?? "").trim();
+  if (!raw) return "";
+  const known = EVENT_TYPE_KEYS[raw.toLowerCase()];
+  if (known) return translate(known);
+  // Only re-case values stored fully lower/upper case, so a custom type such
+  // as "AI Summit" keeps its acronym instead of becoming "Ai Summit".
+  const uniformCase = raw === raw.toLowerCase() || raw === raw.toUpperCase();
+  return uniformCase ? formatPersonName(raw) : raw;
+}
+
+/** Localized reward labels ("money, gadget" → "Argent, Gadget"). */
+export function giftLabel(value: string, translate: Translate): string {
+  return splitGifts(value)
+    .map((part) => {
+      const option = GIFT_OPTIONS.find(
+        (entry) => entry.value === part.toLowerCase(),
+      );
+      return translate(option?.label ?? part);
+    })
+    .join(", ");
+}
+
+/** Partner names, falling back to the bare link for legacy rows. */
+export function partnerNames(event: AppEvent): string {
+  return (event.partners ?? [])
+    .map((partner) => partner.name?.trim() || partner.link?.trim())
+    .filter(Boolean)
+    .join(", ");
 }

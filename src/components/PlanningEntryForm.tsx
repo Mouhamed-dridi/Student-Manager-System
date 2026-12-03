@@ -1,5 +1,15 @@
-import { useEffect, useState } from "react";
-import { Video } from "lucide-react";
+
+import { useEffect, useMemo, useState } from "react";
+import {
+  AlertCircle,
+  BookOpen,
+  ClipboardList,
+  GraduationCap,
+  Loader2,
+  Paperclip,
+  Video,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,15 +21,28 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { materialAliasKey, materialNamesMatch } from "@/lib/courseDisplay";
+import { useI18n } from "@/lib/i18n";
+import { cn } from "@/lib/utils";
 import {
   DEFAULT_PLANNING_CLASSROOM,
+  defaultPlanningSessionType,
+  formatSessionTime,
+  isOnlineSessionType,
   isPlanningSessionType,
+  normalizeMeetingUrl,
   ONLINE_SESSION_LOCATION,
+  parseSessionTime,
+  planningCategoryFor,
+  planningEntryTypesForCategory,
+  planningSessionTypeKey,
   planningSlotKey,
   PLANNING_CLASSROOMS,
+  PLANNING_CUSTOM_EXAM_TYPE,
   PLANNING_SESSION_TYPES,
 } from "@/pages/teacher-portal/planning";
 import type {
+  PlanningCategory,
   PlanningClassOption,
   PlanningEntryValues,
   PlanningRecord,
@@ -36,30 +59,18 @@ import type {
 // teacher picker follows the subject, `timeSlots` for a preset window select
 // and `showNotes` for the internal comment. It also asks for `layout="grid"`,
 // the landscape form (date | class | subject / teacher | type | room / time |
-// topic / notes) — the teacher dialogs stay narrow, so they keep the stack.
+// topic / notes). The teacher dialog asks for `layout="landscape"`: two
+// balanced columns in a wide popup, with the category tabs pinned above the
+// scrolling body and the submit bar pinned below it.
 
-const NO_CLASS = "__none";
 const CUSTOM_TIME = "__custom";
 
-function normalizeClock(value: string): string {
-  const match = value.match(/^(\d{1,2}):(\d{2})/);
-  return match ? `${match[1].padStart(2, "0")}:${match[2]}` : "";
-}
-
-/** Splits a stored "08:30 - 10:00" back into two time inputs. */
-function parseSessionTime(value?: string): { start: string; end: string } {
-  const range = value?.match(/(\d{1,2}:\d{2})\s*[-–]\s*(\d{1,2}:\d{2})/);
-  if (range) {
-    return { start: normalizeClock(range[1]), end: normalizeClock(range[2]) };
-  }
-  const single = value?.match(/(\d{1,2}:\d{2})/);
-  return { start: single ? normalizeClock(single[1]) : "", end: "" };
-}
-
-function formatSessionTime(start: string, end: string): string | undefined {
-  if (start && end) return `${start} - ${end}`;
-  return start || end || undefined;
-}
+/**
+ * "Other / Text" option of the exam type select. It is a view over the stored
+ * type, never a stored value: the row keeps `Exam` (so it still classifies as
+ * an exam) and the typed kind goes to `planning.custom_session_type`.
+ */
+const CUSTOM_EXAM_TYPE = "__custom_exam_type";
 
 /** The live form state, reported so a caller can check for timetable clashes. */
 export interface PlanningEntryDraft {
@@ -71,10 +82,11 @@ export interface PlanningEntryDraft {
 }
 
 /**
- * `stack` is the original single column used by the teacher dialogs; `grid` is
- * the landscape form for the operator's wide session dialog.
+ * `stack` is the original single column; `grid` is the operator's three-column
+ * session dialog; `landscape` is the teacher dialog's two-column wide layout
+ * with pinned tabs and a pinned submit bar.
  */
-export type PlanningEntryLayout = "stack" | "grid";
+export type PlanningEntryLayout = "stack" | "grid" | "landscape";
 
 export interface PlanningEntryFormProps {
   initial?: PlanningRecord;
@@ -116,9 +128,39 @@ export interface PlanningEntryFormProps {
    */
   date?: string;
   onDateChange?: (date: string) => void;
-  /** Landscape grid when the dialog is wide enough, single column otherwise. */
+  /** Wide layout when the dialog is wide enough, single column otherwise. */
   layout?: PlanningEntryLayout;
+  /**
+   * Teacher entry dialog: adds the Course & Materials / Exam / PFE switcher,
+   * narrows the session types per category, relabels the notes field and offers
+   * the daily lesson material attachment. Operator forms keep the full list.
+   */
+  showCategory?: boolean;
+  /**
+   * Entry dialog only: the category tab a new entry opens on, so "+" on a week
+   * column opens the tab the teacher is currently filtering by (PFE filter →
+   * Planning PFE). Editing an existing entry always follows its stored type.
+   */
+  defaultCategory?: PlanningCategory;
+  /**
+   * Uploads a daily lesson material and resolves to its public URL and display
+   * name. Only the teacher page passes it, because the upload is namespaced by
+   * the signed-in teacher's id.
+   */
+  onUploadMaterial?: (
+    file: File,
+  ) => Promise<{ url: string; name: string }>;
 }
+
+const CATEGORY_OPTIONS: {
+  value: PlanningCategory;
+  label: string;
+  icon: typeof BookOpen;
+}[] = [
+    { value: "course", label: "Course & Materials", icon: BookOpen },
+    { value: "exam", label: "Exam Planning", icon: ClipboardList },
+    { value: "pfe", label: "PFE Planning", icon: GraduationCap },
+  ];
 
 export default function PlanningEntryForm({
   initial,
@@ -141,18 +183,48 @@ export default function PlanningEntryForm({
   date,
   onDateChange,
   layout = "stack",
+  showCategory = false,
+  defaultCategory,
+  onUploadMaterial,
 }: PlanningEntryFormProps) {
+  const { t } = useI18n();
+  // A category is a view over the stored session type, so an old row opens on
+  // the right tab without a second column. A new entry opens on the tab the
+  // caller asked for (the teacher page's active filter), Course otherwise.
+  const openingCategory: PlanningCategory = initial
+    ? planningCategoryFor(initial.sessionType)
+    : (defaultCategory ?? "course");
+  const [category, setCategory] = useState<PlanningCategory>(openingCategory);
+  const [materialUrl, setMaterialUrl] = useState(initial?.materialUrl ?? "");
+  const [materialName, setMaterialName] = useState(initial?.materialName ?? "");
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [teacherId, setTeacherId] = useState(
     initial?.teacherId ?? defaultTeacherId ?? "",
   );
-  const [course, setCourse] = useState(initial?.course ?? "");
-  const [sessionType, setSessionType] = useState<PlanningSessionType>(
-    initial?.sessionType ?? "In-class",
+  // A new exam entry starts on the teacher's primary matière for the first
+  // assigned class, so the field is usable without opening the suggestion list.
+  const [course, setCourse] = useState(
+    initial?.course ??
+      (openingCategory === "exam" ? (classes[0]?.materials?.[0] ?? "") : ""),
   );
-  // A teacher with a single assigned class gets it prefilled; otherwise the
-  // field stays blank until they pick one.
+  // The opening tab decides the stored session kind too, so a PFE entry never
+  // starts as "In-class" while the PFE tab is displayed.
+  const [sessionType, setSessionType] = useState<PlanningSessionType>(
+    initial?.sessionType ?? defaultPlanningSessionType(openingCategory),
+  );
+  // "Other / Text" exam kind: the select sits on the sentinel while the typed
+  // value lives in its own state and is stored next to the exam row.
+  const [customTypeMode, setCustomTypeMode] = useState(
+    Boolean(initial?.customSessionType),
+  );
+  const [customSessionType, setCustomSessionType] = useState(
+    initial?.customSessionType ?? "",
+  );
+  // The first assigned class is prefilled so the field is immediately usable;
+  // the placeholder only shows when the teacher has no class at all.
   const [className, setClassName] = useState(
-    initial?.className ?? (classes.length === 1 ? classes[0].label : ""),
+    initial?.className ?? classes[0]?.label ?? "",
   );
   const initialTime = parseSessionTime(
     initial?.sessionTime ?? defaultSessionTime,
@@ -176,6 +248,15 @@ export default function PlanningEntryForm({
   );
   const [content, setContent] = useState(initial?.content ?? "");
   const [notes, setNotes] = useState(initial?.notes ?? "");
+  // Only an Online session carries a link; switching back to In-class clears
+  // it so a classroom session never keeps a leftover Teams meeting.
+  const [meetingUrl, setMeetingUrl] = useState(
+    initial?.sessionType === "Online" ? (initial.meetingUrl ?? "") : "",
+  );
+  const meetingUrlInvalid =
+    isOnlineSessionType(sessionType) &&
+    meetingUrl.trim() !== "" &&
+    normalizeMeetingUrl(meetingUrl) === null;
 
   // A room stored before the list was fixed (or typed by hand) stays
   // selectable, so editing an old entry never silently moves it.
@@ -186,8 +267,57 @@ export default function PlanningEntryForm({
 
   // Same idea for the subject: a legacy free-text course stays selectable so
   // opening and saving a session cannot blank it.
-  const subjectOptions: string[] = [...(subjects ?? courses)];
-  if (course && !subjectOptions.includes(course)) subjectOptions.unshift(course);
+  const subjectOptions = useMemo(() => {
+    const list: string[] = [...(subjects ?? courses)];
+    if (course && !list.includes(course)) list.unshift(course);
+    return list;
+  }, [subjects, courses, course]);
+
+  const selectedClass = classes.find((c) => c.label === className);
+  // The exam tab schedules a matière, not a free session title: the options are
+  // the materials the operator assigned to this teacher in the chosen class
+  // (`branch_materials`, with `planning` as the fallback source in
+  // teacherAssignedClasses). They are deduplicated on the canonical material
+  // key, so "Anglais"/"English" and "ERP Consulting"/"SAP consulting" are
+  // offered once instead of twice.
+  const isExamTab = showCategory && category === "exam";
+  // A PFE sitting has no course: the tab hides that field entirely.
+  const isPfeTab = showCategory && category === "pfe";
+  const examSubjectOptions = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const add = (value: string | undefined) => {
+      const trimmed = value?.trim();
+      if (!trimmed) return;
+      const key = materialAliasKey(trimmed);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      list.push(trimmed);
+    };
+    // The class's assigned matières lead, then every other subject the teacher
+    // has a trace of (their other classes, created courses, past planning and
+    // exam subjects — all of which reach `courses`), then the stored value.
+    for (const material of selectedClass?.materials ?? []) add(material);
+    for (const option of subjectOptions) add(option);
+    add(course);
+    return list;
+  }, [selectedClass, subjectOptions, course]);
+
+  const courseSuggestions = useMemo(() => {
+    const list: string[] = [];
+    const seen = new Set<string>();
+    const add = (val: string | undefined) => {
+      const trimmed = val?.trim();
+      if (!trimmed || seen.has(trimmed.toLowerCase())) return;
+      seen.add(trimmed.toLowerCase());
+      list.push(trimmed);
+    };
+    if (selectedClass?.materials) {
+      for (const m of selectedClass.materials) add(m);
+    }
+    for (const s of subjectOptions) add(s);
+    return list;
+  }, [selectedClass, subjectOptions]);
 
   // Subject → teacher: keep the current pick even when it is not linked to the
   // new subject, and never narrow to nothing (the admin may know better).
@@ -196,26 +326,140 @@ export default function PlanningEntryForm({
   const effectiveTeacherOptions = teacherOptions
     ? qualifiedIds.length > 0
       ? teacherOptions.filter(
-          (option) =>
-            qualifiedIds.includes(option.id) || option.id === teacherId,
-        )
+        (option) =>
+          qualifiedIds.includes(option.id) || option.id === teacherId,
+      )
       : teacherOptions
     : undefined;
   const linkedTeacherCount = effectiveTeacherOptions
     ? effectiveTeacherOptions.filter((option) => qualifiedIds.includes(option.id))
-        .length
+      .length
     : 0;
+
+  const categoryTypes = showCategory
+    ? planningEntryTypesForCategory(category)
+    : PLANNING_SESSION_TYPES;
+  const contentLabel = !showCategory
+    ? t("Topic / course details")
+    : t(
+      category === "exam"
+        ? "Exam notes"
+        : category === "pfe"
+          ? "Jury / supervision notes"
+          : "Topic / course details",
+    );
+  const contentPlaceholder = !showCategory
+    ? t("e.g. Chapter 3: IP Routing Protocols, or Lab 2: React Hooks")
+    : t(
+      category === "exam"
+        ? "e.g. DS on Chapter 4 — closed book, calculators allowed"
+        : category === "pfe"
+          ? "e.g. Mid-project review with the supervisor and the jury"
+          : "e.g. Chapter 3: IP Routing Protocols, or Lab 2: React Hooks",
+    );
+
+  /**
+   * Moves the exam subject to the selected class: the same matière when the
+   * teacher also teaches it there, otherwise their first assigned one. A
+   * subject the teacher typed by hand is left alone — the field is editable, so
+   * a class switch must not overwrite a module that is not in the catalog.
+   */
+  const scopeExamSubjectTo = (
+    materials: readonly string[] | undefined,
+    force = false,
+  ) => {
+    if (!materials || materials.length === 0) return;
+    const typed = course.trim();
+    const isAssigned = classes.some((entry) =>
+      (entry.materials ?? []).some((material) =>
+        materialNamesMatch(material, typed),
+      ),
+    );
+    if (!force && typed && !isAssigned) return;
+    setCourse(
+      materials.find((material) => materialNamesMatch(material, course)) ??
+        materials[0],
+    );
+  };
+
+  const changeCategory = (next: PlanningCategory) => {
+    setCategory(next);
+    // Keep a stored type that already belongs to the chosen category (editing a
+    // DS stays a DS), otherwise start from that category's first kind.
+    if (planningCategoryFor(sessionType) !== next) {
+      const nextType = defaultPlanningSessionType(next);
+      setSessionType(nextType);
+      // A custom exam kind only belongs to the exam tab; leaving it (or opening
+      // another tab) drops it, and the submit payload clears the column.
+      setCustomTypeMode(false);
+      setCustomSessionType("");
+      // Online is the only type with a platform location; switching away from
+      // it restores a real classroom so the room select is never locked empty.
+      if (nextType === "Online") {
+        setRoomName(ONLINE_SESSION_LOCATION);
+      } else if (roomName === ONLINE_SESSION_LOCATION) {
+        setRoomName(DEFAULT_PLANNING_CLASSROOM);
+      }
+      if (!isOnlineSessionType(nextType)) setMeetingUrl("");
+    }
+    // The exam tab schedules a matière, so switching to it re-scopes the field
+    // to the class already picked. Re-clicking the active tab is a no-op: the
+    // stored subject of an entry being edited must survive.
+    if (next === "exam" && next !== category) {
+      // Forced: the previous tab's field was a session title, not a matière, so
+      // the exam subject starts from the class's assignment.
+      scopeExamSubjectTo(
+        classes.find((entry) => entry.label === className)?.materials,
+        true,
+      );
+    }
+  };
+
+  const handleMaterialUpload = async (file: File | null) => {
+    if (!file || !onUploadMaterial) return;
+    setUploading(true);
+    setUploadError(null);
+    try {
+      const uploaded = await onUploadMaterial(file);
+      setMaterialUrl(uploaded.url);
+      setMaterialName(uploaded.name);
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const timeInvalid = Boolean(startTime && endTime && endTime < startTime);
   const teacherMissing = Boolean(teacherOptions && !teacherId);
   const contentMissing = requireContent && content.trim() === "";
-  const valid = !contentMissing && !timeInvalid && !teacherMissing;
+  const customTypeMissing =
+    isExamTab && customTypeMode && customSessionType.trim() === "";
+  const valid =
+    !contentMissing &&
+    !timeInvalid &&
+    !teacherMissing &&
+    !uploading &&
+    !meetingUrlInvalid &&
+    !customTypeMissing;
 
   const isGrid = layout === "grid";
-  // In the grid, every cell is a column of its own; `space-y-1.5` keeps the
-  // label, control and hint tight enough for three rows to fit a landscape
-  // dialog without scrolling.
-  const fieldClass = isGrid ? "min-w-0 space-y-1.5" : "space-y-2";
+  // The teacher dialog: two columns, tabs pinned at the top and the submit bar
+  // pinned at the bottom of a fixed-height popup.
+  const isLandscape = layout === "landscape";
+  const isWide = isGrid || isLandscape;
+  // In the wide layouts every cell is a column of its own; `space-y-1.5` keeps
+  // the label, control and hint tight enough to fit a landscape dialog without
+  // scrolling.
+  const fieldClass = isWide ? "min-w-0 space-y-1.5" : "min-w-0 space-y-2";
+  // Helper captions stay quiet so the form reads as fields, not paragraphs.
+  const hintClass = isWide
+    ? "text-xs text-zinc-500 dark:text-zinc-400"
+    : "text-xs text-muted-foreground";
+  // Long option labels must truncate inside the trigger instead of widening
+  // the card past its right border.
+  const controlClass =
+    "w-full min-w-0 max-w-full box-border [&_[data-slot=select-value]]:min-w-0";
 
   // Optional: the operator branch timetable watches the draft to warn about
   // an overlapping teacher, room or class before the session is saved.
@@ -238,57 +482,115 @@ export default function PlanningEntryForm({
   ]);
 
   return (
-    <div className={isGrid ? "space-y-3" : "space-y-4"}>
+    <div
+      className={
+        isLandscape
+          ? "flex min-h-0 min-w-0 flex-1 flex-col gap-3"
+          : isGrid
+            ? "space-y-3"
+            : "min-w-0 space-y-4"
+      }
+    >
+      {showCategory ? (
+        <div
+          role="group"
+          aria-label={t("Planning category")}
+          className="grid w-full min-w-0 shrink-0 grid-cols-3 gap-0.5 rounded-lg border border-zinc-200 bg-zinc-100 p-[3px] dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          {CATEGORY_OPTIONS.map((option) => {
+            const active = option.value === category;
+            const Icon = option.icon;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => changeCategory(option.value)}
+                className={cn(
+                  "inline-flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 py-1.5 text-[11px] leading-tight font-medium transition-colors",
+                  active
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0 text-center">
+                  {t(option.label)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
       <div
         className={
-          isGrid
-            ? "grid grid-cols-1 items-start gap-x-4 gap-y-3 md:grid-cols-2 lg:grid-cols-3"
-            : "space-y-4"
+          isLandscape
+            ? "grid min-h-0 flex-1 grid-cols-1 content-start items-start gap-x-6 gap-y-4 overflow-y-auto md:grid-cols-2"
+            : isGrid
+              ? "grid grid-cols-1 items-start gap-x-4 gap-y-3 md:grid-cols-2 lg:grid-cols-3"
+              : "min-w-0 space-y-4"
         }
       >
         {onDateChange ? (
           <div className={fieldClass}>
-            <Label htmlFor="log-date">Date</Label>
+            <Label htmlFor="log-date">{t("Date")}</Label>
             <Input
               id="log-date"
               type="date"
+              className={controlClass}
               value={date ?? ""}
               onChange={(event) => onDateChange(event.target.value)}
             />
-            <p className="text-xs text-muted-foreground">
-              Changing the date moves the session.
+            <p className={hintClass}>
+              {t("Changing the date moves the session.")}
             </p>
           </div>
         ) : null}
 
         {lockClass ? (
           <div className={fieldClass}>
-            <Label>Class / Branch</Label>
-            <div className="flex h-8 items-center rounded-lg border bg-muted/40 px-2.5 text-sm">
-              <span className="truncate">{className || "No class"}</span>
+            <Label>{t("Class / Branch")}</Label>
+            <div className="flex h-8 min-w-0 items-center rounded-lg border bg-muted/40 px-2.5 text-sm">
+              <span className="truncate">{className || t("No class")}</span>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Fixed by the branch this timetable belongs to.
+            <p className={hintClass}>
+              {t("Fixed by the branch this timetable belongs to.")}
             </p>
           </div>
         ) : (
           <div className={fieldClass}>
-            <Label>Class</Label>
+            <Label>{t("Class")}</Label>
             <Select
-              value={className || NO_CLASS}
-              onValueChange={(value) =>
-                setClassName(value === NO_CLASS ? "" : (value ?? ""))
-              }
+              // No sentinel value: an empty string is "nothing selected", so
+              // the trigger shows the localized placeholder instead of an
+              // internal `__none` token leaking into the dropdown.
+              value={className}
+              items={classes.map((c) => ({ value: c.label, label: c.label }))}
+              onValueChange={(value) => {
+                const nextClass = value ?? "";
+                setClassName(nextClass);
+                const found = classes.find((c) => c.label === nextClass);
+                const materials = found?.materials ?? [];
+                if (isExamTab) {
+                  // An exam is sat in one class for one matière, so the subject
+                  // follows the class instead of keeping the old one.
+                  scopeExamSubjectTo(materials);
+                } else if (materials.length > 0 && !course) {
+                  setCourse(materials[0]);
+                }
+              }}
             >
-              <SelectTrigger className="w-full">
+              <SelectTrigger className={controlClass}>
                 <SelectValue
                   placeholder={
-                    classes.length > 0 ? "Select class" : "No class assigned"
+                    classes.length > 0
+                      ? t("Select class")
+                      : t("No class assigned")
                   }
                 />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={NO_CLASS}>No class</SelectItem>
                 {classes.map((c) => (
                   <SelectItem key={c.label} value={c.label}>
                     {c.label}
@@ -299,39 +601,91 @@ export default function PlanningEntryForm({
           </div>
         )}
 
-        <div className={fieldClass}>
-          <Label>{subjects ? "Subject" : "Course"}</Label>
-          <Select value={course} onValueChange={(value) => setCourse(value ?? "")}>
-            <SelectTrigger className="w-full">
-              <SelectValue
-                placeholder={
-                  subjectOptions.length > 0
-                    ? subjects
-                      ? "Select subject"
-                      : "Select course"
-                    : "No courses available"
-                }
-              />
-            </SelectTrigger>
-            <SelectContent>
-              {subjectOptions.map((option) => (
-                <SelectItem key={option} value={option}>
-                  {option}
-                </SelectItem>
+        {isExamTab ? (
+          // Exam Planning: the field is the matière of the exam, scoped to the
+          // class it is sat in — not the free session title of Course &
+          // Materials. The chosen subject is still stored in `planning.course`,
+          // which is what the schedule cards and the student week read.
+          <div className={fieldClass}>
+            <Label htmlFor="planning-exam-subject">{t("Subject")}</Label>
+            {/* Editable, not a closed picker: a module the operator never
+                assigned in `branch_materials` can still be typed here. */}
+            <Input
+              id="planning-exam-subject"
+              list="planning-exam-subject-suggestions"
+              value={course}
+              onChange={(e) => setCourse(e.target.value)}
+              placeholder={t("Type a subject, or pick one below")}
+              className={controlClass}
+            />
+            <datalist id="planning-exam-subject-suggestions">
+              {examSubjectOptions.map((option) => (
+                <option key={option} value={option} />
               ))}
-            </SelectContent>
-          </Select>
-        </div>
+            </datalist>
+            {examSubjectOptions.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {examSubjectOptions.slice(0, 8).map((option) => {
+                  const active = materialNamesMatch(option, course);
+                  return (
+                    <button
+                      key={option}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setCourse(option)}
+                      className={cn(
+                        "inline-flex max-w-full items-center rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                        active
+                          ? "border-zinc-400 bg-zinc-100 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100"
+                          : "border-zinc-200 text-zinc-500 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-800 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-100",
+                      )}
+                    >
+                      <span className="truncate">{option}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <p className={hintClass}>
+              {examSubjectOptions.length > 0
+                ? t(
+                  "Your assigned subjects in this class — or type any other module.",
+                )
+                : t("Type the subject of the exam.")}
+            </p>
+          </div>
+        ) : isPfeTab ? null : (
+          <div className={fieldClass}>
+            <Label htmlFor="planning-course-input">
+              {t(subjects ? "Subject" : "Course")}
+            </Label>
+            <Input
+              id="planning-course-input"
+              list="planning-course-suggestions"
+              value={course}
+              onChange={(e) => setCourse(e.target.value)}
+              placeholder={t(
+                "Course or session title (e.g. Introduction SAP ERP, Practical workshop...)",
+              )}
+              className={controlClass}
+            />
+            <datalist id="planning-course-suggestions">
+              {courseSuggestions.map((suggestion) => (
+                <option key={suggestion} value={suggestion} />
+              ))}
+            </datalist>
+          </div>
+        )}
 
         {effectiveTeacherOptions ? (
           <div className={fieldClass}>
-            <Label>Teacher</Label>
+            <Label>{t("Teacher")}</Label>
             <Select
               value={teacherId}
               onValueChange={(value) => setTeacherId(value ?? "")}
             >
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder="Select teacher" />
+              <SelectTrigger className={controlClass}>
+                <SelectValue placeholder={t("Select teacher")} />
               </SelectTrigger>
               <SelectContent>
                 {effectiveTeacherOptions.map((option) => (
@@ -341,23 +695,59 @@ export default function PlanningEntryForm({
                 ))}
               </SelectContent>
             </Select>
-            <p className="text-xs text-muted-foreground">
+            <p className={hintClass}>
               {qualifiedIds.length > 0
-                ? `${linkedTeacherCount} ${
-                    linkedTeacherCount === 1 ? "teacher is" : "teachers are"
-                  } linked to ${course}. Changing this moves the session to that teacher's planning.`
+                ? t(
+                  linkedTeacherCount === 1
+                    ? "{count} teacher is linked to {course}. Changing this moves the session to that teacher's planning."
+                    : "{count} teachers are linked to {course}. Changing this moves the session to that teacher's planning.",
+                  { count: linkedTeacherCount, course },
+                )
                 : teacherQualifier && course
-                  ? `No teacher is linked to ${course} yet — showing all teachers.`
-                  : "Changing this moves the session to that teacher's planning."}
+                  ? t(
+                    "No teacher is linked to {course} yet — showing all teachers.",
+                    { course },
+                  )
+                  : t(
+                    "Changing this moves the session to that teacher's planning.",
+                  )}
             </p>
           </div>
         ) : null}
 
         <div className={fieldClass}>
-          <Label>Session Type</Label>
+          <Label>
+            {t(
+              showCategory
+                ? category === "exam"
+                  ? "Exam Type"
+                  : category === "pfe"
+                    ? "Type"
+                    : "Session Type"
+                : "Session Type",
+            )}
+          </Label>
           <Select
-            value={sessionType}
+            value={customTypeMode ? CUSTOM_EXAM_TYPE : sessionType}
+            items={[
+              ...categoryTypes.map((type) => ({
+                value: type as string,
+                label: t(planningSessionTypeKey(type)),
+              })),
+              // "Other / Text" only exists on the exam tab: the stored kind
+              // stays `Exam` and the typed value goes in its own column.
+              ...(isExamTab
+                ? [{ value: CUSTOM_EXAM_TYPE, label: t("Other / Text") }]
+                : []),
+            ]}
             onValueChange={(value) => {
+              if (value === CUSTOM_EXAM_TYPE) {
+                setCustomTypeMode(true);
+                setSessionType(PLANNING_CUSTOM_EXAM_TYPE);
+                return;
+              }
+              setCustomTypeMode(false);
+              setCustomSessionType("");
               if (!isPlanningSessionType(value)) return;
               setSessionType(value);
               // Switching to Online stamps the meeting platform as the location
@@ -367,42 +757,80 @@ export default function PlanningEntryForm({
               } else if (roomName === ONLINE_SESSION_LOCATION) {
                 setRoomName(DEFAULT_PLANNING_CLASSROOM);
               }
+              // An in-person session cannot keep a meeting link.
+              if (!isOnlineSessionType(value)) setMeetingUrl("");
             }}
           >
-            <SelectTrigger className="w-full">
+            <SelectTrigger className={controlClass}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {PLANNING_SESSION_TYPES.map((type) => (
+              {categoryTypes.map((type) => (
                 <SelectItem key={type} value={type}>
-                  {type}
+                  {t(planningSessionTypeKey(type))}
                 </SelectItem>
               ))}
+              {isExamTab && (
+                <SelectItem value={CUSTOM_EXAM_TYPE}>
+                  {t("Other / Text")}
+                </SelectItem>
+              )}
             </SelectContent>
           </Select>
         </div>
 
-        {sessionType === "Online" ? (
+        {isExamTab && customTypeMode ? (
           <div className={fieldClass}>
-            <Label>Location</Label>
-            <div className="flex h-8 items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 text-sm">
-              <Video className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+            <Label htmlFor="planning-custom-exam-type">
+              {t("Custom exam type")}
+            </Label>
+            <Input
+              id="planning-custom-exam-type"
+              className={controlClass}
+              placeholder={t("e.g. Rattrapage, Contrôle continu…")}
+              aria-invalid={customTypeMissing || undefined}
+              value={customSessionType}
+              onChange={(e) => setCustomSessionType(e.target.value)}
+            />
+            {customTypeMissing ? (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-100"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0">{t("Enter the exam type.")}</span>
+              </div>
+            ) : (
+              <p className={hintClass}>
+                {t("Stored as the exam type of this session.")}
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {isOnlineSessionType(sessionType) ? (
+          <div className={fieldClass}>
+            <Label>{t("Session location")}</Label>
+            <div className="flex h-8 min-w-0 items-center gap-1.5 rounded-lg border bg-muted/40 px-2.5 text-sm">
+              <Video className="h-3.5 w-3.5 shrink-0 text-zinc-600 dark:text-zinc-400" />
               <span className="truncate">{ONLINE_SESSION_LOCATION}</span>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Online sessions meet on {ONLINE_SESSION_LOCATION}, so no
-              classroom is assigned.
+            <p className={hintClass}>
+              {t(
+                "Online sessions meet on {platform}, so no classroom is assigned.",
+                { platform: ONLINE_SESSION_LOCATION },
+              )}
             </p>
           </div>
         ) : (
           <div className={fieldClass}>
-            <Label>Classroom / Room</Label>
+            <Label>{t("Classroom / Room")}</Label>
             <Select
               value={roomName}
               onValueChange={(value) => setRoomName(value ?? "")}
             >
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder="Select classroom" />
+              <SelectTrigger className={controlClass}>
+                <SelectValue placeholder={t("Select classroom")} />
               </SelectTrigger>
               <SelectContent>
                 {roomOptions.map((room) => (
@@ -412,14 +840,51 @@ export default function PlanningEntryForm({
                 ))}
               </SelectContent>
             </Select>
-            <p className="text-xs text-muted-foreground">
-              Shown as a badge next to the session time in every planning view.
+            <p className={hintClass}>
+              {t(
+                "Shown as a badge next to the session time in every planning view.",
+              )}
             </p>
           </div>
         )}
 
+        {isOnlineSessionType(sessionType) ? (
+          <div className={fieldClass}>
+            <Label htmlFor="log-meeting-url">
+              {t("Microsoft Teams link")}
+            </Label>
+            <Input
+              id="log-meeting-url"
+              type="url"
+              inputMode="url"
+              className={controlClass}
+              placeholder="https://teams.microsoft.com/l/meetup-join/..."
+              aria-invalid={meetingUrlInvalid || undefined}
+              value={meetingUrl}
+              onChange={(e) => setMeetingUrl(e.target.value)}
+            />
+            {meetingUrlInvalid ? (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-100"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0">
+                  {t("Enter a valid link starting with https://.")}
+                </span>
+              </div>
+            ) : (
+              <p className={hintClass}>
+                {t(
+                  "Optional. Students get a Join Teams button on their schedule.",
+                )}
+              </p>
+            )}
+          </div>
+        ) : null}
+
         <div className={fieldClass}>
-          <Label>Time</Label>
+          <Label>{t("Time")}</Label>
           {timeSlots && timeSlots.length > 0 ? (
             <Select
               value={slotValue}
@@ -433,8 +898,8 @@ export default function PlanningEntryForm({
                 }
               }}
             >
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder="Select a time slot" />
+              <SelectTrigger className={controlClass}>
+                <SelectValue placeholder={t("Select a time slot")} />
               </SelectTrigger>
               <SelectContent>
                 {timeSlots.map((slot) => (
@@ -442,76 +907,178 @@ export default function PlanningEntryForm({
                     {slot}
                   </SelectItem>
                 ))}
-                <SelectItem value={CUSTOM_TIME}>Custom times…</SelectItem>
+                <SelectItem value={CUSTOM_TIME}>
+                  {t("Custom times…")}
+                </SelectItem>
               </SelectContent>
             </Select>
           ) : null}
           {!timeSlots || slotValue === CUSTOM_TIME ? (
-            <div className="flex items-center gap-2">
+            <div className="grid w-full grid-cols-[1fr_auto_1fr] items-center gap-2.5">
               <Input
                 id="log-start-time"
                 type="time"
-                className="min-w-0 flex-1"
-                aria-label="Session start time"
+                className="w-full min-w-0"
+                aria-label={t("Session start time")}
                 value={startTime}
                 onChange={(e) => setStartTime(e.target.value)}
               />
-              <span className="text-sm text-muted-foreground">to</span>
+              <span className="text-sm text-muted-foreground">{t("to")}</span>
               <Input
                 id="log-end-time"
                 type="time"
-                className="min-w-0 flex-1"
-                aria-label="Session end time"
+                className="w-full min-w-0"
+                aria-label={t("Session end time")}
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
               />
             </div>
           ) : null}
           {timeInvalid ? (
-            <p className="text-xs text-destructive">
-              End time must be after the start time.
-            </p>
+            <div
+              role="alert"
+              className="flex items-center gap-2 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-100"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span>{t("End time must be after the start time.")}</span>
+            </div>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              Optional. Pick a slot, or use custom times for any other window.
+            <p className={hintClass}>
+              {t(
+                "Optional. Pick a slot, or use custom times for any other window.",
+              )}
             </p>
           )}
         </div>
 
         <div
           className={
-            isGrid ? "min-w-0 space-y-1.5 md:col-span-2 lg:col-span-2" : "space-y-2"
+            isLandscape
+              ? "min-w-0 space-y-1.5"
+              : isGrid
+                ? "min-w-0 space-y-1.5 md:col-span-2 lg:col-span-2"
+                : "min-w-0 space-y-2"
           }
         >
-          <Label htmlFor="log-content">Topic / course details</Label>
+          <Label htmlFor="log-content">{contentLabel}</Label>
           <Textarea
             id="log-content"
-            rows={isGrid ? 3 : undefined}
-            placeholder="e.g. Chapter 3: IP Routing Protocols, or Lab 2: React Hooks"
+            rows={isLandscape ? 4 : isGrid ? 3 : undefined}
+            className="w-full min-w-0 max-w-full box-border"
+            placeholder={contentPlaceholder}
             value={content}
             onChange={(e) => setContent(e.target.value)}
             required
           />
         </div>
 
+        {showCategory && category === "course" ? (
+          <div
+            className={
+              isLandscape
+                ? "min-w-0 space-y-1.5 md:col-span-2"
+                : isGrid
+                  ? "min-w-0 space-y-1.5 md:col-span-2 lg:col-span-3"
+                  : "min-w-0 space-y-2"
+            }
+          >
+            <Label htmlFor="log-material">{t("Lesson material")}</Label>
+            <Input
+              id="log-material"
+              type="url"
+              className="w-full min-w-0 max-w-full box-border"
+              placeholder={t(
+                "https://… link to the slides, PDF or resource used in class",
+              )}
+              value={materialUrl}
+              onChange={(e) => {
+                setMaterialUrl(e.target.value);
+                // A pasted link replaces the uploaded file: drop its name so
+                // the badge falls back to the URL instead of a wrong filename.
+                setMaterialName("");
+              }}
+            />
+            {onUploadMaterial ? (
+              <Input
+                id="log-material-file"
+                type="file"
+                disabled={uploading}
+                className="w-full min-w-0 max-w-full box-border"
+                aria-label={t("Upload a lesson material")}
+                onChange={(e) => {
+                  const picked = e.target.files?.[0] ?? null;
+                  void handleMaterialUpload(picked);
+                }}
+              />
+            ) : null}
+            {uploading ? (
+              <p className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                {t("Uploading…")}
+              </p>
+            ) : materialUrl ? (
+              <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-zinc-300 bg-zinc-100 px-2.5 py-1.5 dark:border-zinc-700 dark:bg-zinc-800/80">
+                <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                  <Paperclip className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    {materialName || materialUrl}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  aria-label={t("Remove material")}
+                  className="shrink-0 text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  onClick={() => {
+                    setMaterialUrl("");
+                    setMaterialName("");
+                    setUploadError(null);
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : null}
+            {uploadError ? (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-lg border border-zinc-300 bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/80 dark:text-zinc-100"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0">{uploadError}</span>
+              </div>
+            ) : (
+              <p className={hintClass}>
+                {t(
+                  "Optional. Students see this material on their schedule for that day.",
+                )}
+              </p>
+            )}
+          </div>
+        ) : null}
+
         {showNotes ? (
           <div
             className={
-              isGrid
-                ? "min-w-0 space-y-1.5 md:col-span-2 lg:col-span-3"
-                : "space-y-2"
+              isLandscape
+                ? "min-w-0 space-y-1.5 md:col-span-2"
+                : isGrid
+                  ? "min-w-0 space-y-1.5 md:col-span-2 lg:col-span-3"
+                  : "min-w-0 space-y-2"
             }
           >
-            <Label htmlFor="log-notes">Comment / internal note</Label>
+            <Label htmlFor="log-notes">{t("Comment / internal note")}</Label>
             <Textarea
               id="log-notes"
               rows={isGrid ? 2 : undefined}
-              placeholder="Administrative note, e.g. exam room change or a reminder…"
+              className="w-full min-w-0 max-w-full box-border"
+              placeholder={t(
+                "Administrative note, e.g. exam room change or a reminder…",
+              )}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
-            <p className="text-xs text-muted-foreground">
-              Optional. Internal only — students never see this.
+            <p className={hintClass}>
+              {t("Optional. Internal only — students never see this.")}
             </p>
           </div>
         ) : null}
@@ -519,14 +1086,16 @@ export default function PlanningEntryForm({
 
       <div
         className={
-          isGrid
-            ? "flex flex-wrap items-center justify-end gap-2 border-t pt-3"
-            : "flex justify-end gap-2"
+          isLandscape
+            ? "flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-zinc-200 pt-3 dark:border-zinc-800"
+            : isGrid
+              ? "flex flex-wrap items-center justify-end gap-2 border-t pt-3"
+              : "flex items-center justify-end gap-3 pt-2"
         }
       >
         {showCancel ? (
           <Button variant="outline" size="sm" onClick={onCancel}>
-            Cancel
+            {t("Cancel")}
           </Button>
         ) : null}
         <Button
@@ -538,7 +1107,9 @@ export default function PlanningEntryForm({
             // stored scope, but only while the label itself is unchanged.
             const keepsExisting = className === (initial?.className ?? "");
             onSubmit({
-              course: course || undefined,
+              // A PFE session carries no course: the field is hidden on that
+              // tab and the write drops any value a legacy row carried.
+              course: isPfeTab ? undefined : course || undefined,
               sessionType,
               className: className || undefined,
               programId:
@@ -547,6 +1118,9 @@ export default function PlanningEntryForm({
               trainingId:
                 selected?.trainingId ||
                 (keepsExisting ? initial?.trainingId : undefined),
+              branchId:
+                selected?.branchId ||
+                (keepsExisting ? initial?.branchId : undefined),
               sessionTime: formatSessionTime(startTime, endTime),
               roomName:
                 sessionType === "Online"
@@ -558,6 +1132,26 @@ export default function PlanningEntryForm({
               ...(showNotes && (notes.trim() || initial?.notes)
                 ? { notes: notes.trim() }
                 : {}),
+              // Teacher dialog: the material follows the category, so switching
+              // an entry to Exam/PFE clears a previously attached course file.
+              ...(showCategory
+                ? {
+                  materialUrl:
+                    category === "course" ? materialUrl.trim() : "",
+                  materialName:
+                    category === "course" ? materialName.trim() : "",
+                  // Empty on every other tab, so switching an exam entry to
+                  // Course/PFE clears a previously typed custom kind.
+                  customSessionType:
+                    isExamTab && customTypeMode
+                      ? customSessionType.trim()
+                      : "",
+                }
+                : {}),
+              // Empty for an in-person session, which nulls any stored link.
+              meetingUrl: isOnlineSessionType(sessionType)
+                ? (normalizeMeetingUrl(meetingUrl) ?? "")
+                : "",
               ...(teacherOptions ? { teacherId: teacherId || undefined } : {}),
             });
           }}

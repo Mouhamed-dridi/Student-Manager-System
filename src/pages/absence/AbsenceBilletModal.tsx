@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Printer, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -9,11 +9,15 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useBranding } from "@/lib/branding";
+import { recordBilletPrint } from "@/lib/billetPrints";
+import { useT } from "@/lib/i18n";
 import {
   errorMessage,
+  resolveBilletContext,
   saveAbsenceBillet,
   type AbsenceBillet,
   type AttendanceRecord,
+  type BilletSessionContext,
 } from "@/lib/api";
 
 // Printable student absence ticket ("billet d'absence").
@@ -36,30 +40,43 @@ interface AbsenceBilletModalProps {
   onClose: () => void;
   /** Called once the new ticket has been stored. */
   onSaved?: (billet: AbsenceBillet) => void;
+  /** Opens the printer right away (the archive's Re-print action). */
+  autoPrint?: boolean;
 }
 
-/** Class / branch printed on the ticket, with the same fallbacks as the log. */
+/**
+ * Class / branch printed on the ticket, with the same fallbacks as the log.
+ * The attendance row stores the training (sometimes without its branch), so
+ * the program is prefixed as "CAP · Vendeur caissier étalagiste" when the
+ * label does not already name it.
+ */
 function classLabel(record: AttendanceRecord): string {
-  return (
-    record.className?.trim() ||
-    record.training?.trim() ||
-    record.program?.trim() ||
-    "General"
-  );
+  const className = record.className?.trim();
+  const program = record.program?.trim();
+  const training = record.training?.trim();
+  const base = className || training || program || "General";
+  // Only a real branch code is prefixed; a longer program label is a class
+  // name of its own and would duplicate the training.
+  const branchCode = /^(CAP|BTP|BTS)/i.exec(program ?? "")?.[0]?.toUpperCase();
+  if (branchCode && !new RegExp(`^${branchCode}\\b`, "i").test(base)) {
+    return `${branchCode} · ${base}`;
+  }
+  return base;
 }
 
 /**
  * Course / subject line. The attendance log does not carry a subject, so the
  * ticket uses the training (or program when the class label already includes
- * it) instead of printing the class twice.
+ * it) instead of printing the class twice. `resolveBilletContext()` upgrades
+ * this to the scheduled session's subject when the match is unambiguous.
  */
-function courseLabel(record: AttendanceRecord): string {
+function subjectLabel(record: AttendanceRecord): string {
   const className = record.className?.trim();
   const training = record.training?.trim();
   const program = record.program?.trim();
   if (training && training !== className) return training;
   if (program && program !== className) return program;
-  return training || program || "—";
+  return training || program || "";
 }
 
 function formatBilletDate(value?: string | null): string {
@@ -84,16 +101,26 @@ function makeBilletCode(date?: string | null): string {
 }
 
 /** Snapshots one attendance row into a new archive ticket. */
-function archiveBillet(record: AttendanceRecord, code: string) {
+function archiveBillet(
+  record: AttendanceRecord,
+  code: string,
+  context: BilletSessionContext | null,
+) {
   return saveAbsenceBillet({
     attendanceId: record.id,
+    // students.id, only when the row recorded an individual student target.
+    studentId: record.targetType === "student" ? record.userId : null,
     studentName: record.fullName,
     className: classLabel(record),
-    program: record.program ?? null,
-    training: record.training ?? null,
-    course: courseLabel(record),
-    absenceDate: record.date?.slice(0, 10) || null,
-    absenceTime: record.time ?? record.absenceTime ?? null,
+    // The scheduled session wins; otherwise keep the class label as subject.
+    // Never store the "—" placeholder: a blank column is honest, a dash is not.
+    subject: context?.subject || subjectLabel(record) || null,
+    teacherName: context?.teacherName ?? null,
+    // `absence_date` is NOT NULL in the live table; a row without one falls
+    // back to today rather than failing the archive and losing the ticket.
+    absenceDate:
+      record.date?.slice(0, 10) || new Date().toISOString().slice(0, 10),
+    timeSlot: record.time ?? record.absenceTime ?? null,
     code,
   });
 }
@@ -122,7 +149,9 @@ export default function AbsenceBilletModal({
   billet: archived,
   onClose,
   onSaved,
+  autoPrint = false,
 }: AbsenceBilletModalProps) {
+  const t = useT();
   const branding = useBranding();
   const [billet, setBillet] = useState<AbsenceBillet | null>(archived ?? null);
   // A fresh ticket is archived on mount, so it starts in the saving state.
@@ -155,7 +184,14 @@ export default function AbsenceBilletModal({
     setSaving(true);
     setError(null);
     try {
-      const saved = await archiveBillet(record, code);
+      const context = await resolveBilletContext(
+        record.className,
+        record.date,
+        record.time ?? record.absenceTime ?? null,
+        record.program,
+        record.training,
+      ).catch(() => null);
+      const saved = await archiveBillet(record, code, context);
       setBillet(saved);
       onSaved?.(saved);
     } catch (err) {
@@ -171,7 +207,18 @@ export default function AbsenceBilletModal({
   useEffect(() => {
     if (!record || archivedRef.current) return;
     archivedRef.current = true;
-    archiveBillet(record, code)
+    (async () => {
+      // Subject/teacher need one planning lookup; failing it must not cost the
+      // ticket, so the context degrades to the class label and a blank teacher.
+      const context = await resolveBilletContext(
+        record.className,
+        record.date,
+        record.time ?? record.absenceTime ?? null,
+        record.program,
+        record.training,
+      ).catch(() => null);
+      return archiveBillet(record, code, context);
+    })()
       .then((saved) => {
         setBillet(saved);
         setSaving(false);
@@ -183,11 +230,25 @@ export default function AbsenceBilletModal({
       });
   }, [record, code, onSaved]);
 
+  const printTicket = useCallback(() => {
+    recordBilletPrint(code);
+    window.print();
+  }, [code]);
+
+  // Re-print opens the printer once the sheet is laid out; Preview never does.
+  useEffect(() => {
+    if (!autoPrint || !billet) return;
+    const timer = window.setTimeout(printTicket, 400);
+    return () => window.clearTimeout(timer);
+  }, [autoPrint, billet, printTicket]);
+
   const studentName = billet?.studentName ?? record?.fullName ?? "—";
   const className = billet?.className || (record ? classLabel(record) : "—");
-  const course = billet?.course || (record ? courseLabel(record) : "—");
+  const subject =
+    billet?.subject || (record ? subjectLabel(record) : "") || "—";
+  const teacherName = billet?.teacherName || null;
   const absenceDate = billet?.absenceDate ?? record?.date ?? null;
-  const absenceTime = billet?.absenceTime ?? record?.time ?? null;
+  const timeSlot = billet?.timeSlot ?? record?.time ?? null;
   const issuedAt = billet
     ? new Date(billet.createdAt).toLocaleString()
     : new Date().toLocaleString();
@@ -196,13 +257,13 @@ export default function AbsenceBilletModal({
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>Absence ticket</DialogTitle>
+          <DialogTitle>{t("Absence ticket")}</DialogTitle>
           <DialogDescription>
             {billet
-              ? "Archived billet — reprint it at any time."
+              ? t("Archived billet - reprint it at any time.")
               : saving
-                ? "Generating the billet and saving it to the archive…"
-                : "Printable billet d'absence."}
+                ? t("Generating the billet and saving it to the archive.")
+                : t("Printable billet d'absence.")}
           </DialogDescription>
         </DialogHeader>
 
@@ -252,9 +313,10 @@ export default function AbsenceBilletModal({
             <div className="grid grid-cols-2 gap-x-4 gap-y-2.5">
               <Field label="Student" value={studentName} wide />
               <Field label="Class / Branch" value={className} />
-              <Field label="Course / Subject" value={course} />
+              <Field label="Course / Subject" value={subject} />
+              <Field label="Teacher" value={teacherName || "—"} />
               <Field label="Date of absence" value={formatBilletDate(absenceDate)} />
-              <Field label="Time" value={absenceTime?.trim() || "—"} />
+              <Field label="Time" value={timeSlot?.trim() || "—"} />
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded border border-dashed border-neutral-300 px-3 py-2">
@@ -291,23 +353,23 @@ export default function AbsenceBilletModal({
         </div>
 
         {saving ? (
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
+          <p className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Saving to the Billets archive…
+            {t("Saving to the Billets archive.")}
           </p>
         ) : null}
         {billet ? (
-          <p className="text-xs text-muted-foreground">
-            Saved to the Billets archive.
+          <p className="text-xs text-zinc-500 dark:text-zinc-400">
+            {t("Saved to the Billets archive.")}
           </p>
         ) : null}
         {error ? (
           <p className="text-xs text-destructive">{error}</p>
         ) : null}
 
-        <div className="billet-no-print flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-          <span className="text-xs text-muted-foreground">
-            A5 · “Save as PDF” keeps a copy
+        <div className="billet-no-print flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200 pt-3 dark:border-zinc-800">
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            {t("A5 · “Save as PDF” keeps a copy")}
           </span>
           <div className="flex gap-2">
             {error && record ? (
@@ -317,15 +379,15 @@ export default function AbsenceBilletModal({
                 onClick={() => void retryArchive()}
               >
                 <RotateCcw className="h-4 w-4" />
-                Retry save
+                {t("Retry save")}
               </Button>
             ) : null}
             <Button variant="outline" onClick={onClose}>
-              Close
+              {t("Close")}
             </Button>
-            <Button onClick={() => window.print()}>
+            <Button onClick={printTicket}>
               <Printer className="h-4 w-4" />
-              Print ticket
+              {t("Print ticket")}
             </Button>
           </div>
         </div>

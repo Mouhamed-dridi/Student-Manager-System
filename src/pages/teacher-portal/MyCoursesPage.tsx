@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pencil, Trash2, Upload, X } from "lucide-react";
 import {
   AlertDialog,
@@ -34,16 +34,31 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   deleteTeacherCourse,
   errorMessage,
+  listBranches,
+  listBranchMaterials,
+  listPrograms,
   listTeacherCourses,
+  listTrainings,
+  resolveTeacherTeachingContext,
   saveTeacherCourse,
   subscribeToTable,
-  teacherCourseAssignment,
   toMaterialList,
   uploadCourseMaterial,
   uploadCourseThumbnail,
 } from "@/lib/api";
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
 import { useNestedView } from "@/hooks/viewHistory";
+import type {
+  BranchMaterialRecord,
+} from "@/lib/api";
+import {
+  cleanMaterialLabel,
+  materialAliasKey,
+  materialNamesMatch,
+  normalizeCourseName,
+  subjectNamesMatch,
+} from "@/lib/courseDisplay";
+import { useI18n } from "@/lib/i18n";
 import type {
   CourseMaterial,
   ScheduledCourseView,
@@ -52,7 +67,9 @@ import type {
 import type { Teacher } from "@/pages/teachers/TeacherForm";
 import { loadCurrentTeacher } from "./currentTeacher";
 
-const THUMBNAIL_MAX_WIDTH = 400;
+// Covers are shown at ~380px in the card grid, so 1200px keeps them sharp on
+// 2x/3x displays while still being a reasonable Storage object.
+const THUMBNAIL_MAX_WIDTH = 1200;
 
 // Course-detail metadata. The values are stored as the same short display
 // strings the columns already hold in Supabase (see the courses block in
@@ -61,8 +78,9 @@ const LEVEL_OPTIONS = ["Beginner", "Intermediate", "Expert"];
 
 const FORMAT_OPTIONS = ["Video", "Document", "Video & Document"];
 
-// Downscales a picked image to a ≤400px-wide JPEG blob that will be uploaded
-// to Supabase Storage (keeps the stored thumbnails small).
+// Downscales a picked image to at most 1200px wide and encodes a high-quality
+// JPEG for Supabase Storage. The card and detail view serve this original
+// object directly (no render/image transform), so it must already be crisp.
 async function fileToThumbnailJpeg(file: File): Promise<Blob> {
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -90,7 +108,7 @@ async function fileToThumbnailJpeg(file: File): Promise<Blob> {
       (blob) =>
         blob ? resolve(blob) : reject(new Error("Image could not be encoded")),
       "image/jpeg",
-      0.75,
+      0.85,
     ),
   );
 }
@@ -100,8 +118,15 @@ type ViewKey = "my-courses" | "add-course" | "detail";
 interface CourseFormValues {
   name: string;
   description: string;
+  /** Material (matière) the course is taught under. */
+  subject?: string;
   program: string;
   training: string;
+  /** Required class FKs. A course without both is invisible to students. */
+  programId: string;
+  trainingId: string;
+  /** Exact branch_materials row of the selected training, when available. */
+  materialId?: string;
   subtitle?: string;
   level?: string;
   duration?: string;
@@ -116,10 +141,53 @@ interface CourseFormValues {
   materials?: (CourseMaterial & { file?: File })[];
 }
 
+interface ProgramOption {
+  id: string;
+  code: string;
+  name: string;
+}
+
+interface TrainingOption {
+  id: string;
+  name: string;
+  programId: string;
+}
+
+/** One curriculum material of a branch, with the training it belongs to. */
+interface BranchMaterialOption {
+  id: string;
+  name: string;
+  trainingId: string;
+}
+
 interface CourseFormProps {
   initialData?: TeacherCourseRecord;
-  /** Locked program/training pulled from the logged-in teacher's profile. */
-  lockedAssignment?: { program?: string; training?: string };
+  /** Program/training pre-filled from the logged-in teacher's profile. Both
+   *  remain editable, but they are always required. */
+  lockedAssignment?: {
+    program?: string;
+    training?: string;
+    programId?: string;
+    trainingId?: string;
+  };
+  /**
+   * Curriculum materials of every branch. The form narrows them to the selected
+   * training, so a course is filed under one of the ~6–8 subjects of its own
+   * class and the student filter can group by that clean reference.
+   */
+  branchMaterials?: BranchMaterialOption[];
+  /**
+   * Legacy fallback: free material names (the teacher's own materials) used
+   * when the branches schema is unavailable, so the picker is not empty.
+   */
+  materialOptions?: string[];
+  /** Matière preselected for a new course: an assigned branch material, else
+   *  the teacher's specialty, so transverse teachers do not have to hunt for
+   *  their own material in the picker. */
+  defaultMaterial?: string;
+  /** Whether the teacher teaches anything at all (profile class, material, or
+   *  a planning session). False is the only case that shows the amber notice. */
+  hasTeachingAssignment?: boolean;
   onSubmit: (values: CourseFormValues) => Promise<void>;
   onCancel: () => void;
 }
@@ -127,21 +195,19 @@ interface CourseFormProps {
 function CourseForm({
   initialData,
   lockedAssignment,
+  branchMaterials,
+  materialOptions,
+  defaultMaterial,
+  hasTeachingAssignment = true,
   onSubmit,
   onCancel,
 }: CourseFormProps) {
-  // Program/training come exclusively from the logged-in teacher's profile:
-  // the form has no selectors, so the submitted payload always matches the
-  // teacher's assignment. Teachers without an assignment (or the original
-  // class of a course being edited) keep whatever the record carries today.
-  const assignment =
-    lockedAssignment?.program && lockedAssignment.training
-      ? {
-          program: lockedAssignment.program,
-          training: lockedAssignment.training,
-        }
-      : null;
+  const { t } = useI18n();
   const [name, setName] = useState(initialData?.name ?? "");
+  const [subject, setSubject] = useState(initialData?.subject ?? "");
+  // Exact branch_materials row picked in the Matière select. The subject name
+  // above is kept as the human-readable snapshot on the course row.
+  const [materialId, setMaterialId] = useState(initialData?.materialId ?? "");
   const [description, setDescription] = useState(
     initialData?.description ?? "",
   );
@@ -173,18 +239,219 @@ function CourseForm({
     toMaterialList(initialData?.materials) ?? [],
   );
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const programValue = assignment?.program ?? initialData?.program ?? "";
-  const trainingValue = assignment?.training ?? initialData?.training ?? "";
-  const valid = name.trim() !== "";
+  // Program/training catalog. Both are required on every save: a row without
+  // program_id/training_id is listed for its teacher but never reaches the
+  // student portal, which scopes courses to the student's training.
+  const [programOptions, setProgramOptions] = useState<ProgramOption[]>([]);
+  const [allTrainings, setAllTrainings] = useState<TrainingOption[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+  // Seeded from the edited row first, then the teacher's profile. Names are
+  // kept as a fallback so a legacy row (or a profile without resolved ids) can
+  // still preselect the right options once the catalog loads.
+  const storedProgram = initialData?.program || lockedAssignment?.program || "";
+  const storedTraining = initialData?.training || lockedAssignment?.training || "";
+  const [programId, setProgramId] = useState(
+    initialData?.programId || lockedAssignment?.programId || "",
+  );
+  const [trainingId, setTrainingId] = useState(
+    initialData?.trainingId || lockedAssignment?.trainingId || "",
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([listPrograms(), listTrainings()])
+      .then(([programs, trainings]) => {
+        if (cancelled) return;
+        setProgramOptions(
+          programs.map((program) => ({
+            id: program.id,
+            code: program.code,
+            name: program.name,
+          })),
+        );
+        setAllTrainings(
+          trainings.map((training) => ({
+            id: training.id,
+            name: training.name,
+            programId: training.program_id,
+          })),
+        );
+      })
+      .catch(() => {
+        // The catalog is optional at read time; the form still blocks saving
+        // until a valid program/training pair can be selected.
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Smart defaults: when the teacher's profile has a single class (or the
+  // course already belongs to one), preselect it. The selects stay editable so
+  // another valid program/training can still be chosen.
+  const defaultProgramId = useMemo(() => {
+    if (
+      programId &&
+      (programOptions.length === 0 ||
+        programOptions.some((program) => program.id === programId))
+    ) {
+      return programId;
+    }
+    const wanted = normalizeCourseName(storedProgram);
+    if (!wanted) return "";
+    return (
+      programOptions.find(
+        (program) =>
+          normalizeCourseName(program.code) === wanted ||
+          normalizeCourseName(program.name) === wanted,
+      )?.id ?? ""
+    );
+  }, [programId, programOptions, storedProgram]);
+  const effectiveProgramId = defaultProgramId;
+
+  const trainingOptions = useMemo(
+    () =>
+      allTrainings.filter(
+        (training) => training.programId === effectiveProgramId,
+      ),
+    [allTrainings, effectiveProgramId],
+  );
+
+  const effectiveTrainingId = useMemo(() => {
+    if (
+      trainingId &&
+      (allTrainings.length === 0 ||
+        trainingOptions.some((training) => training.id === trainingId))
+    ) {
+      return trainingId;
+    }
+    const wanted = normalizeCourseName(storedTraining);
+    if (!wanted) return "";
+    return (
+      trainingOptions.find(
+        (training) => normalizeCourseName(training.name) === wanted,
+      )?.id ?? ""
+    );
+  }, [trainingId, trainingOptions, allTrainings.length, storedTraining]);
+
+  const selectedProgram = programOptions.find(
+    (program) => program.id === effectiveProgramId,
+  );
+  const selectedTraining = trainingOptions.find(
+    (training) => training.id === effectiveTrainingId,
+  );
+  const programValue = selectedProgram?.code || storedProgram || "";
+  const trainingValue = selectedTraining?.name || storedTraining || "";
+
+  const programItems = programOptions.map((program) => ({
+    value: program.id,
+    label: program.name ? `${program.code} · ${program.name}` : program.code,
+  }));
+  // Keep an already-stored id selectable/visible while the catalog is still
+  // loading (or when its row is unreadable), instead of showing a blank trigger.
+  if (
+    effectiveProgramId &&
+    !programItems.some((item) => item.value === effectiveProgramId)
+  ) {
+    programItems.push({
+      value: effectiveProgramId,
+      label: storedProgram || effectiveProgramId,
+    });
+  }
+  const trainingItems = trainingOptions.map((training) => ({
+    value: training.id,
+    label: training.name,
+  }));
+  if (
+    effectiveTrainingId &&
+    !trainingItems.some((item) => item.value === effectiveTrainingId)
+  ) {
+    trainingItems.push({
+      value: effectiveTrainingId,
+      label: storedTraining || effectiveTrainingId,
+    });
+  }
+
+  // Curriculum materials of the selected training. The branches schema is
+  // optional: when it is missing (or the training has no branch yet) the
+  // teacher's own material names remain available as a legacy fallback.
+  const materialChoices = useMemo(() => {
+    const catalog = branchMaterials ?? [];
+    const scoped = catalog.filter(
+      (material) =>
+        !material.trainingId || material.trainingId === effectiveTrainingId,
+    );
+    // Once the curriculum catalog is readable, it is the only source: a
+    // material from another class must never be filed under this training. The
+    // teacher's own names are a legacy fallback for databases without the
+    // branches schema.
+    const source: { id?: string; name: string }[] =
+      catalog.length > 0
+        ? scoped.map((material) => ({ id: material.id, name: material.name }))
+        : (materialOptions ?? []).map((name) => ({ name }));
+    const seen = new Map<string, { id?: string; name: string }>();
+    for (const option of source) {
+      const label = cleanMaterialLabel(option.name);
+      const key = materialAliasKey(label);
+      if (!key || seen.has(key)) continue;
+      seen.set(key, { ...option, name: label });
+    }
+    return [...seen.values()];
+  }, [branchMaterials, materialOptions, effectiveTrainingId]);
+
+  // A new course starts on the teacher's default material (assigned branch
+  // material, else specialty), but only when that material belongs to the
+  // selected training. Derived rather than stored so a catalog that resolves
+  // after mount still fills it in, while an explicit pick always wins. Editing
+  // never changes the stored matière.
+  const defaultMaterialOption = materialChoices.find((option) =>
+    materialNamesMatch(option.name, defaultMaterial),
+  );
+  const effectiveSubject =
+    subject || (initialData ? "" : defaultMaterialOption?.name ?? "");
+  // Keep a legacy/other subject selectable while editing even when it is not
+  // in this class's curriculum, so an existing course is never silently
+  // re-filed under a different material. A legacy JSON payload is sanitized so
+  // it can never render as a raw attachment blob.
+  const currentSubject = cleanMaterialLabel(effectiveSubject);
+  const materialItems = materialChoices.map((option) => ({
+    value: option.id || `name:${materialAliasKey(option.name)}`,
+    label: option.name,
+    id: option.id,
+    name: option.name,
+  }));
+  if (
+    currentSubject &&
+    !materialItems.some((item) => materialNamesMatch(item.name, currentSubject))
+  ) {
+    materialItems.unshift({
+      value: materialId || `name:${materialAliasKey(currentSubject)}`,
+      label: currentSubject,
+      id: materialId || undefined,
+      name: currentSubject,
+    });
+  }
+  const selectedMaterial = materialItems.find(
+    (item) =>
+      (materialId && item.id === materialId) ||
+      materialNamesMatch(item.name, currentSubject),
+  );
+  const selectedMaterialValue = selectedMaterial?.value ?? null;
+  const effectiveMaterialId = selectedMaterial?.id ?? "";
+  const effectiveMaterialName = selectedMaterial?.name ?? currentSubject;
 
   return (
     <div className="max-w-xl">
       <p className="text-sm text-muted-foreground">
-        {assignment
-          ? "Program and training are taken from your profile — no need to pick them."
-          : "Program and training now come from your profile automatically."}
+        {t(
+          "Program and training are required so students in the selected training can see this course.",
+        )}
       </p>
 
       <div className="mt-4 space-y-4">
@@ -192,11 +459,140 @@ function CourseForm({
           <Label htmlFor="course-title">Title</Label>
           <Input
             id="course-title"
-            placeholder="e.g. JavaScript Essentials"
+            placeholder="e.g. Implementing an SAP Solution"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value);
+              setValidationError(null);
+            }}
             required
           />
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label htmlFor="course-program">{t("Program")} *</Label>
+            <Select
+              value={effectiveProgramId || null}
+              items={programItems}
+              onValueChange={(value) => {
+                setProgramId(value ?? "");
+                // A training belongs to exactly one program; switching the
+                // program must clear the stale training instead of submitting
+                // a mismatched pair.
+                setTrainingId("");
+                setMaterialId("");
+                setSubject("");
+                setValidationError(null);
+              }}
+            >
+              <SelectTrigger
+                id="course-program"
+                className="w-full"
+                aria-invalid={Boolean(validationError) && !effectiveProgramId}
+              >
+                <SelectValue placeholder={t("Select a program")} />
+              </SelectTrigger>
+              <SelectContent>
+                {programItems.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="course-training">{t("Training")} *</Label>
+            <Select
+              value={effectiveTrainingId || null}
+              items={trainingItems}
+              onValueChange={(value) => {
+                setTrainingId(value ?? "");
+                // The material picker is scoped to the training, so a material
+                // from the previous class can never be submitted with the new
+                // one.
+                setMaterialId("");
+                setSubject("");
+                setValidationError(null);
+              }}
+              disabled={!effectiveProgramId || trainingOptions.length === 0}
+            >
+              <SelectTrigger
+                id="course-training"
+                className="w-full"
+                aria-invalid={Boolean(validationError) && !effectiveTrainingId}
+              >
+                <SelectValue
+                  placeholder={
+                    effectiveProgramId
+                      ? t("Select a training")
+                      : t("Select a program first")
+                  }
+                />
+              </SelectTrigger>
+              <SelectContent>
+                {trainingItems.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+        {catalogLoaded && programOptions.length === 0 ? (
+          <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+            {t(
+              "No programs are available yet. Ask the administration to create one before adding a course.",
+            )}
+          </p>
+        ) : catalogLoaded &&
+          effectiveProgramId &&
+          trainingOptions.length === 0 ? (
+          <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+            {t("No trainings are available for this program yet.")}
+          </p>
+        ) : storedProgram || storedTraining ? (
+          <p className="text-xs text-muted-foreground">
+            {t(
+              "Pre-filled from your profile. You can change the program and training.",
+            )}
+          </p>
+        ) : !hasTeachingAssignment ? (
+          <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
+            {t(
+              "Your profile has no assigned class yet. Pick the program and training this course belongs to.",
+            )}
+          </p>
+        ) : null}
+        <div className="space-y-2">
+          <Label>Material (matière)</Label>
+          <Select
+            value={selectedMaterialValue}
+            items={materialItems.map(({ value, label }) => ({ value, label }))}
+            onValueChange={(value) => {
+              const picked = materialItems.find((item) => item.value === value);
+              setMaterialId(picked?.id ?? "");
+              setSubject(picked?.name ?? "");
+              setValidationError(null);
+            }}
+          >
+            <SelectTrigger>
+              <SelectValue placeholder="Select a material" />
+            </SelectTrigger>
+            <SelectContent>
+              {materialItems.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <p className="text-xs text-muted-foreground">
+            {materialItems.length > 0
+              ? "Students see this course under the selected material of their class."
+              : "No material was found for this training yet. Ask the administration to add it under Materials before linking courses."}
+          </p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="course-description">
@@ -295,28 +691,6 @@ function CourseForm({
             rows={5}
           />
         </div>
-        {assignment ? (
-          <>
-            <div className="space-y-2">
-              <Label>Program (from your profile)</Label>
-              <div className="rounded-lg border bg-muted/50 px-3 py-2 text-sm font-medium">
-                {assignment.program}
-              </div>
-            </div>
-            <div className="space-y-2">
-              <Label>Training (from your profile)</Label>
-              <div className="rounded-lg border bg-muted/50 px-3 py-2 text-sm font-medium">
-                {assignment.training}
-              </div>
-            </div>
-          </>
-        ) : (
-          <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
-            Your profile has no assigned program or training yet, so this course
-            will be recorded without one until the center assigns you a
-            program/training.
-          </p>
-        )}
         <div className="space-y-2">
           <Label htmlFor="course-thumbnail">Thumbnail image (optional)</Label>
           <Input
@@ -387,21 +761,56 @@ function CourseForm({
           ) : null}
         </div>
 
+        {validationError ? (
+          <p className="text-sm text-destructive" role="alert">
+            {validationError}
+          </p>
+        ) : null}
         {saveError ? (
           <p className="text-sm text-destructive">{saveError}</p>
         ) : null}
 
         <div className="flex gap-2">
           <Button
-            disabled={!valid || saving}
+            disabled={saving}
             onClick={async () => {
-              setSaving(true);
+              // Block the write before it reaches Supabase. A course without a
+              // program/training is visible to its teacher but hidden from every
+              // student, so the form refuses to submit an incomplete pair.
+              setValidationError(null);
               setSaveError(null);
+              if (!name.trim()) {
+                setValidationError(t("Please enter a course title."));
+                return;
+              }
+              if (!effectiveProgramId) {
+                setValidationError(
+                  t("Select a program before saving this course."),
+                );
+                return;
+              }
+              if (!effectiveTrainingId) {
+                setValidationError(
+                  t("Select a training before saving this course."),
+                );
+                return;
+              }
+              if (materialItems.length > 0 && !effectiveMaterialName) {
+                setValidationError(
+                  t("Select a material before saving this course."),
+                );
+                return;
+              }
+              setSaving(true);
               const values: CourseFormValues = {
                 name: name.trim(),
                 description: description.trim(),
+                subject: effectiveMaterialName || undefined,
+                materialId: effectiveMaterialId || undefined,
                 program: programValue,
                 training: trainingValue,
+                programId: effectiveProgramId,
+                trainingId: effectiveTrainingId,
                 subtitle: subtitle.trim() || undefined,
                 level: level || undefined,
                 duration: duration.trim() || undefined,
@@ -441,7 +850,24 @@ export default function MyCoursesPage() {
   const [assignment, setAssignment] = useState<{
     program: string;
     training: string;
+    programId?: string;
+    trainingId?: string;
   } | null>(null);
+  // Materials (matières) the course picker offers: the teacher's class branch,
+  // narrowed to the materials assigned to this teacher when there are any.
+  const [classMaterials, setClassMaterials] = useState<BranchMaterialRecord[]>([]);
+  // Full curriculum catalog, tagged with the training of its branch, so the
+  // form can scope the Matière select to the program/training being edited.
+  const [branchMaterials, setBranchMaterials] = useState<
+    BranchMaterialOption[]
+  >([]);
+  // First of the teacher's own materials, else their specialty: preselected in
+  // the Add Course form.
+  const [preferredMaterial, setPreferredMaterial] = useState("");
+  // Optimistic until the full context resolves, so the amber "no assignment"
+  // notice never flashes for a teacher who is staffed through materials or
+  // planning.
+  const [hasTeachingAssignment, setHasTeachingAssignment] = useState(true);
   const [view, setView] = useState<ViewKey>("my-courses");
   const [editing, setEditing] = useState<TeacherCourseRecord | null>(null);
   // Course shown in the full-page detail view (instead of the card grid).
@@ -487,14 +913,22 @@ export default function MyCoursesPage() {
           return;
         }
         setTeacher(record);
-        teacherCourseAssignment(record.id)
-          .then((a) => {
-            if (!cancelled && a.program && a.training) {
-              setAssignment({ program: a.program, training: a.training });
+        resolveTeacherTeachingContext(record.id)
+          .then((ctx) => {
+            if (cancelled) return;
+            setHasTeachingAssignment(ctx.hasAssignment);
+            setPreferredMaterial(ctx.materials[0] ?? record.specialty ?? "");
+            if (ctx.program && ctx.training) {
+              setAssignment({
+                program: ctx.program,
+                training: ctx.training,
+                programId: ctx.programId,
+                trainingId: ctx.trainingId,
+              });
             }
           })
           .catch(() => {});
-await refresh(record.id);
+        void refresh(record.id);
       })
       .catch(() => {
         if (!cancelled) setTeacher(null);
@@ -503,6 +937,73 @@ await refresh(record.id);
       cancelled = true;
     };
   }, [refresh]);
+
+  // Load the material catalog once the teacher and their class are known. The
+  // materials assigned to this teacher ANYWHERE win, because a material is tied
+  // to the teacher rather than to one branch: "ERP Consulting" is taught in the
+  // Commerce international class while this teacher's profile resolves to the
+  // IT-support class, so a branch-only list would never offer it. Only when the
+  // teacher has no assignment at all does the class's full catalog apply, so
+  // they can still link a new course.
+  const assignmentTrainingId = assignment?.trainingId;
+  const assignmentTraining = assignment?.training;
+  const teacherId = teacher?.id;
+  useEffect(() => {
+    if (!teacherId) return;
+    let cancelled = false;
+    Promise.all([listBranches(), listBranchMaterials()])
+      .then(([branches, all]) => {
+        if (cancelled) return;
+        const wantedTraining = normalizeCourseName(assignmentTraining);
+        const branch = branches.find(
+          (b) =>
+            (assignmentTrainingId && b.trainingId === assignmentTrainingId) ||
+            (wantedTraining &&
+              assignmentTraining !== undefined &&
+              subjectNamesMatch(b.name, assignmentTraining)),
+        );
+        const inBranch = branch
+          ? all.filter((m) => m.branchId === branch.id)
+          : [];
+        // The whole curriculum catalog, keyed by the training each branch
+        // mirrors: the form filters this by its selected training so a course
+        // is always filed under one of that class's materials.
+        const trainingByBranch = new Map(
+          branches.map((b) => [b.id, b.trainingId] as const),
+        );
+        setBranchMaterials(
+          all.flatMap((material) => {
+            const trainingId = trainingByBranch.get(material.branchId);
+            const name = cleanMaterialLabel(material.name);
+            return trainingId && name
+              ? [{ id: material.id, name, trainingId }]
+              : [];
+          }),
+        );
+        const mine = all.filter(
+          (m) => m.teacherId === teacherId && m.name.trim() !== "",
+        );
+        const offered = mine.length > 0 ? mine : inBranch;
+        // The same material exists in several branches; the course only stores
+        // its name, so one option per normalized name is enough.
+        const seen = new Set<string>();
+        setClassMaterials(
+          offered.filter((m) => {
+            const key = normalizeCourseName(m.name);
+            if (!key || seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          }),
+        );
+      })
+      .catch(() => {
+        // Branches schema is optional; the picker stays empty and the form
+        // still saves until supabase/branches-materials-migration.sql runs.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [teacherId, assignmentTrainingId, assignmentTraining]);
 
   // Live updates: courses added/edited/removed in another browser appear
   // here without a manual refresh. Runs once the teacher record resolves.
@@ -577,6 +1078,8 @@ await refresh(record.id);
         id: crypto.randomUUID(),
         teacherId: teacher.id,
         published: new Date().toISOString(),
+        // The form already resolved the program/training pair (required), so
+        // the insert carries real FKs instead of NULL class columns.
         ...courseValues,
       };
     }
@@ -597,11 +1100,14 @@ await refresh(record.id);
         ),
       );
     }
+    // The write has completed (or thrown) by now; close the form immediately
+    // and let the list refresh in the background instead of keeping the
+    // button on "Saving…" for another round-trip.
     await saveTeacherCourse(record);
     setEditing(null);
     setDetail(null);
     setView("my-courses");
-    await refresh(teacher?.id);
+    void refresh(teacher?.id);
   };
 
   const confirmDelete = async () => {
@@ -735,9 +1241,20 @@ await refresh(record.id);
             initialData={editing ?? undefined}
             lockedAssignment={
               assignment
-                ? { program: assignment.program, training: assignment.training }
+                ? {
+                    program: assignment.program,
+                    training: assignment.training,
+                    programId: assignment.programId,
+                    trainingId: assignment.trainingId,
+                  }
                 : undefined
             }
+            branchMaterials={branchMaterials}
+            materialOptions={classMaterials.map((material) => material.name)}
+            defaultMaterial={
+              preferredMaterial || classMaterials[0]?.name || undefined
+            }
+            hasTeachingAssignment={hasTeachingAssignment}
             onSubmit={handleSubmit}
             onCancel={() => {
               setEditing(null);

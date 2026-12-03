@@ -1,4 +1,9 @@
 import { listTeacherCourses } from "@/lib/api";
+import {
+  cleanMaterialLabel,
+  materialNamesMatch,
+  subjectNamesMatch,
+} from "@/lib/courseDisplay";
 
 export const PROGRAMS = ["BTP", "BTS", "CAP"] as const;
 
@@ -105,6 +110,10 @@ export interface CourseDetails {
 export interface TeacherCourseRecord extends CourseDetails {
   id: string;
   teacherId: string;
+  /** Material (matière) the course is taught under, e.g. "ERP Consulting". */
+  subject?: string;
+  /** Exact `branch_materials` row the course is filed under (optional schema). */
+  materialId?: string;
   program: string;
   training: string;
   programId?: string;
@@ -121,6 +130,10 @@ export interface TeacherCourseRecord extends CourseDetails {
 export interface ScheduledCourseView extends ScheduledCourse, CourseDetails {
   id?: string;
   teacherId?: string;
+  /** Material (matière) the course is taught under, e.g. "ERP Consulting". */
+  subject?: string;
+  /** Exact `branch_materials` row the course is filed under (optional schema). */
+  materialId?: string;
   program?: string;
   training?: string;
   programId?: string;
@@ -133,32 +146,41 @@ export interface ScheduledCourseView extends ScheduledCourse, CourseDetails {
 
 // Teacher-created courses are scoped to the teacher's class. Prefer matching
 // by the real foreign keys (program_id/training_id); fall back to the joined
-const norm = (s: string | undefined | null) =>
-  (s ?? "").trim().toLocaleLowerCase();
-
-// A course belongs to a student's class when either their UUID FKs agree
-// (both sides non-null) or the resolved program/training NAME text agrees
-// (trimmed, case-insensitive) — guarding against whitespace/case drift in the
-// joined programs(code)/trainings(name) strings.
+// program/training NAME text, normalized so case, accents and punctuation do
+// not hide a course ("Réseaux & Sécurité" vs "reseaux-securite").
+//
+// A course belongs to a student's class when the training FK agrees (which
+// implies its program) or the resolved names agree after normalization. Names
+// are compared with whole-word matching rather than byte equality: a stored
+// "BTS — Commerce international" must still reach the student whose training is
+// "Commerce international (BTS)". A missing name on either side is unknown, not
+// a mismatch, so a legacy row whose FK was never backfilled still reaches the
+// student whose training matches.
 function courseInClass(
   c: TeacherCourseRecord,
   program: string,
   training: string,
   assignment?: { programId?: string; trainingId?: string },
 ): boolean {
-  if (
-    assignment?.programId &&
-    assignment.trainingId &&
-    c.programId &&
-    c.trainingId &&
-    c.programId === assignment.programId &&
-    c.trainingId === assignment.trainingId
-  ) {
+  if (assignment?.trainingId && c.trainingId === assignment.trainingId) {
     return true;
   }
-  return (
-    norm(c.program) === norm(program) && norm(c.training) === norm(training)
-  );
+  if (!program.trim() || !training.trim()) return false;
+  if (!subjectNamesMatch(c.training, training)) return false;
+  return !c.program.trim() || subjectNamesMatch(c.program, program);
+}
+
+// A subject named in the planification may be taught in several BTS
+// specializations, so the course row's training scope cannot be required to
+// match. Its program tier still must (or be unknown on legacy rows), otherwise
+// a generic subject like "Anglais" would also pull in every other program's
+// course with the same name.
+function courseSharesProgram(
+  c: TeacherCourseRecord,
+  program: string,
+): boolean {
+  if (!program.trim() || !c.program.trim()) return true;
+  return subjectNamesMatch(c.program, program);
 }
 
 // Seeded entries carry no id/teacherId; teacher-created ones do.
@@ -166,20 +188,40 @@ function courseInClass(
 // The class of the student (program_id/training_id) is used as a server-side
 // filter when both FKs exist; otherwise ALL course rows are fetched and the
 // robust name comparison above picks the matches.
+//
+// `scheduledSubjects` is the student's planification: every distinct matière
+// scheduled for their class. A transverse subject (Arabic, English, ...) is
+// often attached to another BTS specialization while still being taught to
+// this class, so a course row whose title matches a scheduled subject is kept
+// even when its program/training scope points elsewhere. Without this, the
+// student only saw the courses scoped to their one specialization.
+//
+// `classMaterials` are the materials (matières) of the student's class and
+// `classTeacherIds` the teachers assigned to them. They are the strongest
+// signal available: a course belongs to this class when its teacher is the one
+// assigned a material here, even if the row was stamped with another
+// program/training (ERP Consulting is a Commerce international material, but
+// the teacher's profile may resolve to the IT-support class). Without this,
+// such a course was silently dropped before the page could attribute it to its
+// material.
 export async function loadScheduledCourses(
   program: string,
   training: string,
-  assignment?: { programId?: string; trainingId?: string },
+  assignment?: {
+    programId?: string;
+    trainingId?: string;
+    scheduledSubjects?: string[];
+    classMaterials?: string[];
+    classTeacherIds?: string[];
+  },
 ): Promise<ScheduledCourseView[]> {
   const seeded: ScheduledCourseView[] =
     COURSES[program as Program]?.[training] ?? [];
-  const addedRows =
-    assignment?.programId && assignment.trainingId
-      ? await listTeacherCourses({
-          programId: assignment.programId,
-          trainingId: assignment.trainingId,
-        })
-      : await listTeacherCourses();
+  // Fetch the whole shared `courses` table and filter here. A server-side
+  // program_id/training_id filter silently hides legacy teacher rows whose FKs
+  // are NULL even when their joined names match the student's class — the
+  // teacher's Cours module lists those rows, so the student must see them too.
+  const addedRows = await listTeacherCourses();
   // TeacherCourseRecord and ScheduledCourseView declare the same field set, so
   // a live course row carries straight across. This used to be an explicit
   // destructure-and-rebuild allow-list, which silently dropped any field added
@@ -187,8 +229,24 @@ export async function loadScheduledCourses(
   // (subtitle/level/duration/format/skills/syllabus) before it could reach the
   // student view. The cast below still fails to compile if the two shapes ever
   // diverge.
-  const added = addedRows.filter((c) =>
-    courseInClass(c, program, training, assignment),
+  const scheduledSubjects = assignment?.scheduledSubjects ?? [];
+  const classMaterials = assignment?.classMaterials ?? [];
+  const classTeacherIds = new Set(
+    (assignment?.classTeacherIds ?? []).filter((id) => id.trim() !== ""),
+  );
+  const added = addedRows.filter(
+    (c) =>
+      courseInClass(c, program, training, assignment) ||
+      (c.teacherId !== "" && classTeacherIds.has(c.teacherId)) ||
+      classMaterials.some((material) =>
+        materialNamesMatch(cleanMaterialLabel(c.subject), material),
+      ) ||
+      (courseSharesProgram(c, program) &&
+        scheduledSubjects.some(
+          (subject) =>
+            materialNamesMatch(c.name, subject) ||
+            materialNamesMatch(cleanMaterialLabel(c.subject), subject),
+        )),
   ) as ScheduledCourseView[];
   return [...seeded, ...added];
 }

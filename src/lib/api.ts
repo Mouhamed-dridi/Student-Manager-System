@@ -1,6 +1,12 @@
 import { supabase } from "@/lib/supabase";
 import { getRole } from "@/lib/session";
+import { setTheme } from "@/lib/theme";
 import { bucketForMaterial, COURSE_COVERS_BUCKET } from "@/lib/courseBuckets";
+import {
+  normalizeCourseName,
+  subjectAliasKey,
+  subjectNamesMatch,
+} from "@/lib/courseDisplay";
 import type { Student } from "@/pages/students/StudentForm";
 import type { Teacher } from "@/pages/teachers/TeacherForm";
 import {
@@ -11,8 +17,12 @@ import {
 } from "@/pages/pay/paymentTypes";
 import type { Publication } from "@/pages/publications/publicationTypes";
 import type { CourseMaterial, TeacherCourseRecord } from "@/lib/trainings";
+export type { CourseMaterial, TeacherCourseRecord };
 import type { ExamRecord, GradeRecord } from "@/pages/teacher-portal/exams";
-import { isPlanningSessionType } from "@/pages/teacher-portal/planning";
+import {
+  isPlanningSessionType,
+  planningCategoryFor,
+} from "@/pages/teacher-portal/planning";
 import type { PlanningRecord } from "@/pages/teacher-portal/planning";
 
 // Every Supabase call in the app goes through this module. Rows use
@@ -26,6 +36,15 @@ export function errorMessage(error: unknown): string {
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const PROBE_TIMEOUT_MS = 8000;
+
+/**
+ * Budget for a Storage upload. The 15 s query timeout is far too short for a
+ * byte transfer: a 1 MB course file measures ~20-25 s on a slow uplink, so any
+ * real PDF/video was rejected mid-upload with the generic "request timed out"
+ * message before `courses` was ever written. Still bounded, so a dead
+ * connection surfaces instead of hanging forever.
+ */
+const UPLOAD_TIMEOUT_MS = 15 * 60 * 1000;
 
 /**
  * Guarantees a query settles even when the underlying Supabase fetch stalls
@@ -103,6 +122,15 @@ export async function listTrainings(
   );
 }
 
+/** Postgres uuid shape. Values that fail this must be sent as NULL: PostgREST
+ *  rejects the whole write with 22P02 otherwise. */
+function isUuid(value: string | null | undefined): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim())
+  );
+}
+
 async function resolveProgramTrainingIds(
   programCode: string,
   trainingName: string,
@@ -121,6 +149,204 @@ async function resolveProgramTrainingIds(
     programId: program?.id ?? "",
     trainingId: training?.id ?? "",
   };
+}
+
+// ---------------------------------------------------------------- branches
+//
+// A branch is the class record behind one training: `branches` holds the level
+// (CAP/BTP/BTS), the display name and the mirrored training id, while
+// `branch_materials` is that class's module list with ONE teacher per material
+// — which is how a class is staffed by several teachers at once.
+//
+// Both tables are optional schema (supabase/branches-materials-migration.sql):
+// reads degrade to empty lists before it is applied, and writes throw the
+// actionable message below instead of a raw PostgREST error.
+
+export type BranchLevel = "CAP" | "BTP" | "BTS";
+
+export interface BranchRecord {
+  id: string;
+  /** The training this class mirrors: planning and students scope by it. */
+  trainingId: string;
+  name: string;
+  level: BranchLevel | "";
+  programId: string;
+  programCode: string;
+}
+
+export interface BranchMaterialRecord {
+  id: string;
+  branchId: string;
+  name: string;
+  description: string;
+  teacherId: string | null;
+  teacherName: string;
+}
+
+export interface BranchMaterialInput {
+  /** Omitted when the material is new. */
+  id?: string;
+  branchId: string;
+  name: string;
+  description: string;
+  teacherId: string | null;
+}
+
+const BRANCHES_MISSING =
+  "The branches tables are missing. Run supabase/branches-materials-migration.sql in the Supabase SQL Editor, then reload.";
+
+interface BranchRow {
+  id: string;
+  level: string | null;
+  name: string;
+  training_id: string | null;
+  trainings: {
+    id: string;
+    name: string;
+    program_id: string | null;
+    programs: { code: string } | null;
+  } | null;
+}
+
+interface BranchMaterialRow {
+  id: string;
+  branch_id: string;
+  name: string;
+  description: string | null;
+  teacher_id: string | null;
+  teachers: { id: string; full_name: string } | null;
+}
+
+const BRANCH_SELECT =
+  "id,level,name,training_id,trainings(id,name,program_id,programs(code))";
+const BRANCH_MATERIAL_SELECT =
+  "id,branch_id,name,description,teacher_id,teachers(id,full_name)";
+
+function branchLevelOf(
+  raw: string | null | undefined,
+  fallback = "",
+): BranchLevel | "" {
+  const value = (raw || fallback).trim().toUpperCase();
+  return value === "CAP" || value === "BTP" || value === "BTS" ? value : "";
+}
+
+function branchFromRow(row: BranchRow): BranchRecord {
+  const programCode = row.trainings?.programs?.code ?? "";
+  const level = branchLevelOf(row.level, programCode);
+  return {
+    id: row.id,
+    trainingId: row.training_id ?? "",
+    name: row.name,
+    level,
+    programId: row.trainings?.program_id ?? "",
+    programCode: programCode || level,
+  };
+}
+
+function branchMaterialFromRow(row: BranchMaterialRow): BranchMaterialRecord {
+  return {
+    id: row.id,
+    branchId: row.branch_id,
+    name: row.name,
+    description: row.description ?? "",
+    teacherId: row.teacher_id ?? null,
+    teacherName: row.teachers?.full_name ?? "",
+  };
+}
+
+let branchesSchemaPromise: Promise<boolean> | null = null;
+
+/**
+ * True when the live database has both branches tables. Probed once per app
+ * load; module-private on purpose (see AGENTS.md) so components go through the
+ * guarded functions below instead of checking the flag themselves.
+ */
+async function hasBranchesSchema(): Promise<boolean> {
+  if (!branchesSchemaPromise) {
+    branchesSchemaPromise = Promise.all([
+      hasColumn("branches", "id"),
+      hasColumn("branch_materials", "id"),
+    ])
+      .then((flags) => flags.every(Boolean))
+      .catch(() => false);
+  }
+  return branchesSchemaPromise;
+}
+
+/** Every branch, alphabetically by class name. Empty before the migration. */
+export async function listBranches(): Promise<BranchRecord[]> {
+  if (!(await hasBranchesSchema())) return [];
+  const { data, error } = await withTimeout(
+    supabase.from("branches").select(BRANCH_SELECT).order("name"),
+  );
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as unknown as BranchRow[]).map(branchFromRow);
+}
+
+/** The module list of one branch (all branches when `branchId` is omitted). */
+export async function listBranchMaterials(
+  branchId?: string,
+): Promise<BranchMaterialRecord[]> {
+  if (!(await hasBranchesSchema())) return [];
+  let builder = supabase.from("branch_materials").select(BRANCH_MATERIAL_SELECT);
+  if (branchId) builder = builder.eq("branch_id", branchId);
+  const { data, error } = await withTimeout(builder.order("name"));
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as unknown as BranchMaterialRow[]).map(
+    branchMaterialFromRow,
+  );
+}
+
+/** Inserts a material, or updates the one named by `input.id`. */
+export async function saveBranchMaterial(
+  input: BranchMaterialInput,
+): Promise<BranchMaterialRecord> {
+  if (!(await hasBranchesSchema())) throw new Error(BRANCHES_MISSING);
+  const fields = {
+    name: input.name.trim(),
+    description: input.description.trim() || null,
+    teacher_id: input.teacherId,
+  };
+  const { data, error } = await withTimeout(
+    input.id
+      ? supabase
+          .from("branch_materials")
+          .update(fields)
+          .eq("id", input.id)
+          .select(BRANCH_MATERIAL_SELECT)
+          .single()
+      : supabase
+          .from("branch_materials")
+          .insert({ ...fields, branch_id: input.branchId })
+          .select(BRANCH_MATERIAL_SELECT)
+          .single(),
+  );
+  if (error) throw new Error(error.message);
+  return branchMaterialFromRow(data as unknown as BranchMaterialRow);
+}
+
+/**
+ * Assigns (or clears, with `null`) the teacher of one material. Writes only
+ * `teacher_id`, so an inline change can never clobber a concurrent name or
+ * description edit.
+ */
+export async function assignBranchMaterialTeacher(
+  id: string,
+  teacherId: string | null,
+): Promise<void> {
+  if (!(await hasBranchesSchema())) throw new Error(BRANCHES_MISSING);
+  const { error } = await withTimeout(
+    supabase.from("branch_materials").update({ teacher_id: teacherId }).eq("id", id),
+  );
+  if (error) throw new Error(error.message);
+}
+
+export async function deleteBranchMaterial(id: string): Promise<void> {
+  if (!(await hasBranchesSchema())) throw new Error(BRANCHES_MISSING);
+  const { error } = await withTimeout(
+    supabase.from("branch_materials").delete().eq("id", id),
+  );
+  if (error) throw new Error(error.message);
 }
 
 // ---------------------------------------------------------------- students
@@ -441,6 +667,7 @@ export async function restoreStudents(ids: string[]): Promise<void> {
 export interface AccountInfo {
   id: string;
   fullName: string;
+  email: string;
   password?: string;
   blocked?: boolean;
   program: string;
@@ -453,16 +680,17 @@ export async function listStudentAccounts(): Promise<AccountInfo[]> {
   const builder = capabilities.students
     ? supabase
         .from("students")
-        .select("id, full_name, password, blocked, programs(code), trainings(name)")
+        .select("id, full_name, email, password, blocked, programs(code), trainings(name)")
         .or("is_deleted.is.false,is_deleted.is.null")
     : supabase
         .from("students")
-        .select("id, full_name, password, blocked, programs(code), trainings(name)");
+        .select("id, full_name, email, password, blocked, programs(code), trainings(name)");
   const { data, error } = await withTimeout(builder);
   if (error) throw new Error(error.message);
   let accounts = (data ?? []).map((r: Record<string, unknown>) => ({
     id: r.id as string,
     fullName: (r.full_name as string) ?? "",
+    email: (r.email as string | null) ?? "",
     password: (r.password as string) ?? undefined,
     blocked: r.blocked === true,
     program: ((r.programs as { code: string } | null)?.code ?? "") as Student["program"],
@@ -492,6 +720,8 @@ interface TeacherRow {
   training: string | null;
   password: string | null;
   blocked: boolean | null;
+  /** Optional mirror of `user_profiles.avatar_url` (teacher-avatar migration). */
+  avatar_url?: string | null;
   is_deleted?: boolean;
   deleted_at?: string | null;
 }
@@ -511,6 +741,7 @@ function teacherFromRow(row: TeacherRow): Teacher {
     education: row.education ?? undefined,
     password: row.password ?? undefined,
     blocked: row.blocked === true ? true : undefined,
+    avatarUrl: row.avatar_url ?? undefined,
   };
 }
 
@@ -677,16 +908,17 @@ export async function listTeacherAccounts(): Promise<AccountInfo[]> {
   const builder = capabilities.teachers
     ? supabase
         .from("teachers")
-        .select("id, full_name, password, blocked, specialty")
+        .select("id, full_name, email, password, blocked, specialty")
         .or("is_deleted.is.false,is_deleted.is.null")
     : supabase
         .from("teachers")
-        .select("id, full_name, password, blocked, specialty");
+        .select("id, full_name, email, password, blocked, specialty");
   const { data, error } = await withTimeout(builder);
   if (error) throw new Error(error.message);
   let accounts = (data ?? []).map((r: Record<string, unknown>) => ({
     id: r.id as string,
     fullName: (r.full_name as string) ?? "",
+    email: (r.email as string | null) ?? "",
     password: (r.password as string) ?? undefined,
     blocked: r.blocked === true,
     program: "",
@@ -930,6 +1162,18 @@ export async function insertPayment(payment: Payment): Promise<Payment> {
   if (!caps.supportsPlanDetails && hasPlanDetails(payment)) {
     throw new Error(PAYMENTS_PLAN_MISSING);
   }
+  const created = newHistoryEntry(
+    "created",
+    [],
+    paymentSnapshot(payment),
+  );
+  if (!caps.supportsHistory) {
+    localEditHistory.push({
+      paymentId: payment.id,
+      studentName: payment.studentName,
+      entry: created,
+    });
+  }
   const { data, error } = await withTimeout(
     supabase
       .from("payments")
@@ -942,6 +1186,7 @@ export async function insertPayment(payment: Payment): Promise<Payment> {
         // Payments are always recorded as paid; status is no longer chosen.
         status: payment.status ?? "paid",
         ...(caps.supportsPlanDetails ? planDetailPayload(payment) : {}),
+        ...(caps.supportsHistory ? { edit_history: [created] } : {}),
       })
       .select()
       .single(),
@@ -956,6 +1201,18 @@ export async function insertPayments(payments: Payment[]): Promise<void> {
   if (!caps.supportsPlanDetails && payments.some(hasPlanDetails)) {
     throw new Error(PAYMENTS_PLAN_MISSING);
   }
+  const createdEntries = new Map(
+    payments.map((p) => [p.id, newHistoryEntry("created", [], paymentSnapshot(p))]),
+  );
+  if (!caps.supportsHistory) {
+    for (const p of payments) {
+      localEditHistory.push({
+        paymentId: p.id,
+        studentName: p.studentName,
+        entry: createdEntries.get(p.id)!,
+      });
+    }
+  }
   const { error } = await withTimeout(
     supabase
       .from("payments")
@@ -968,6 +1225,9 @@ export async function insertPayments(payments: Payment[]): Promise<void> {
           payment_date: p.paymentDate,
           status: p.status ?? "paid",
           ...(caps.supportsPlanDetails ? planDetailPayload(p) : {}),
+          ...(caps.supportsHistory
+            ? { edit_history: [createdEntries.get(p.id)] }
+            : {}),
         })),
       ),
   );
@@ -981,11 +1241,18 @@ export interface PaymentFieldChange {
   to: string;
 }
 
-/** One recorded edit; entries are appended to payments.edit_history. */
+/** What happened to the payment: created, edited or moved to the trash. */
+export type PaymentHistoryAction = "created" | "updated" | "deleted";
+
+/** One recorded action; entries are appended to payments.edit_history. */
 export interface EditHistoryEntry {
   changedAt: string;
   changedBy: string;
+  /** Entries written before actions were typed are all edits. */
+  actionType?: PaymentHistoryAction;
   changes: PaymentFieldChange[];
+  /** Key field values of a created/deleted payment (a snapshot). */
+  details?: PaymentFieldChange[];
 }
 
 /** An edit-history entry paired with its payment, for the History page. */
@@ -1027,6 +1294,68 @@ function paymentDiffs(before: Payment, after: Payment): PaymentFieldChange[] {
   return changes;
 }
 
+/** The key details of a whole payment, used for created/deleted entries. */
+function paymentSnapshot(payment: Payment): PaymentFieldChange[] {
+  return PAYMENT_FIELD_COMPARATORS.filter(
+    ({ label }) => label !== "Student",
+  ).map(({ label, value }) => ({
+    field: label,
+    from: "",
+    to: value(payment),
+  }));
+}
+
+function newHistoryEntry(
+  actionType: PaymentHistoryAction,
+  changes: PaymentFieldChange[],
+  details?: PaymentFieldChange[],
+): EditHistoryEntry {
+  return {
+    changedAt: new Date().toISOString(),
+    changedBy: getRole() ?? "operator",
+    actionType,
+    changes,
+    ...(details ? { details } : {}),
+  };
+}
+
+/** The stored edit_history array of one payment (empty when unreadable). */
+async function readPaymentHistory(
+  paymentId: string,
+): Promise<EditHistoryEntry[]> {
+  const { data: current } = await withTimeout(
+    supabase
+      .from("payments")
+      .select("edit_history")
+      .eq("id", paymentId)
+      .maybeSingle(),
+  );
+  const raw = (current as { edit_history?: unknown } | null)?.edit_history;
+  return Array.isArray(raw) ? (raw as EditHistoryEntry[]) : [];
+}
+
+/**
+ * Where a new history entry goes: appended to edit_history when the column
+ * exists, otherwise into the in-session log. Returns the update payload
+ * fragment so the caller can fold it into its own update.
+ */
+async function paymentHistoryPayload(
+  payment: Payment,
+  entry: EditHistoryEntry,
+  supportsHistory: boolean,
+): Promise<Record<string, unknown>> {
+  if (!supportsHistory) {
+    localEditHistory.push({
+      paymentId: payment.id,
+      studentName: payment.studentName,
+      entry,
+    });
+    return {};
+  }
+  const existing = await readPaymentHistory(payment.id);
+  return { edit_history: [...existing, entry] };
+}
+
 /**
  * Updates the editable fields of an existing payment and appends one entry
  * describing the change to the payment's edit_history (jsonb) column when that
@@ -1049,34 +1378,12 @@ export async function updatePayment(
     payment_date: after.paymentDate,
     status: after.status ?? "paid",
     ...(caps.supportsPlanDetails ? planDetailPayload(after) : {}),
+    ...(await paymentHistoryPayload(
+      after,
+      newHistoryEntry("updated", changes),
+      caps.supportsHistory,
+    )),
   };
-  const entry: EditHistoryEntry = {
-    changedAt: new Date().toISOString(),
-    changedBy: getRole() ?? "operator",
-    changes,
-  };
-  if (caps.supportsHistory) {
-    const { data: current } = await withTimeout(
-      supabase
-        .from("payments")
-        .select("edit_history")
-        .eq("id", after.id)
-        .maybeSingle(),
-    );
-    const existing = Array.isArray(
-      (current as { edit_history?: unknown } | null)?.edit_history,
-    )
-      ? ((current as { edit_history: unknown }).edit_history as EditHistoryEntry[])
-      : [];
-    payload.edit_history = [...existing, entry];
-  } else {
-    // No edit_history column: track this edit in-memory for the session.
-    localEditHistory.push({
-      paymentId: after.id,
-      studentName: after.studentName,
-      entry,
-    });
-  }
   const { error } = await withTimeout(
     supabase.from("payments").update(payload).eq("id", after.id),
   );
@@ -1091,14 +1398,24 @@ export async function updatePayment(
  */
 export async function softDeletePayment(payment: Payment): Promise<void> {
   const caps = await detectPaymentsCapabilities();
+  const history = await paymentHistoryPayload(
+    payment,
+    newHistoryEntry("deleted", [], paymentSnapshot(payment)),
+    caps.supportsHistory,
+  );
   if (!caps.supportsTrash) {
     localTrashDeletedAt.set(payment.id, new Date().toISOString());
-    return;
+    if (!caps.supportsHistory) return;
   }
   const { error } = await withTimeout(
     supabase
       .from("payments")
-      .update({ is_deleted: true, deleted_at: new Date().toISOString() })
+      .update({
+        ...(caps.supportsTrash
+          ? { is_deleted: true, deleted_at: new Date().toISOString() }
+          : {}),
+        ...history,
+      })
       .eq("id", payment.id),
   );
   if (error) throw new Error(error.message);
@@ -1107,23 +1424,32 @@ export async function softDeletePayment(payment: Payment): Promise<void> {
 /** Restores a trashed payment back to the active list. */
 export async function restorePayment(payment: Payment): Promise<void> {
   const caps = await detectPaymentsCapabilities();
+  const history = await paymentHistoryPayload(
+    payment,
+    newHistoryEntry("updated", [{ field: "Status", from: "Deleted", to: "Active" }]),
+    caps.supportsHistory,
+  );
   if (!caps.supportsTrash) {
     localTrashDeletedAt.delete(payment.id);
-    return;
+    if (!caps.supportsHistory) return;
   }
   const { error } = await withTimeout(
     supabase
       .from("payments")
-      .update({ is_deleted: false, deleted_at: null })
+      .update({
+        ...(caps.supportsTrash ? { is_deleted: false, deleted_at: null } : {}),
+        ...history,
+      })
       .eq("id", payment.id),
   );
   if (error) throw new Error(error.message);
 }
 
 /**
- * Every recorded payment edit across all payments (incl. trashed), newest
- * first. When the edit_history column is missing this serves the in-memory
- * log from this session instead of querying it.
+ * Every recorded payment action (created / updated / deleted) across all
+ * payments (incl. trashed), newest first. When the edit_history column is
+ * missing this serves the in-memory log from this session instead of
+ * querying it.
  */
 export async function listPaymentHistory(): Promise<PaymentHistoryItem[]> {
   const caps = await detectPaymentsCapabilities();
@@ -1142,8 +1468,13 @@ export async function listPaymentHistory(): Promise<PaymentHistoryItem[]> {
       for (const entry of history) {
         items.push({
           paymentId: row.id,
-          studentName: studentNameFor.get(row.student_id) ?? "Unknown student",
-          entry,
+          studentName: studentNameFor.get(row.student_id) ?? "",
+          entry: {
+            ...entry,
+            // Legacy entries predate actions; every one of them is an edit.
+            actionType: entry.actionType ?? "updated",
+            changes: Array.isArray(entry.changes) ? entry.changes : [],
+          },
         });
       }
     }
@@ -2117,20 +2448,25 @@ export async function hardDeleteAttendance(ids: string[]): Promise<void> {
  * Every printed field is a snapshot copied out of the attendance row at
  * generation time: the archive must keep showing the ticket that was handed to
  * the student even after the log row is edited, trashed or purged.
+ *
+ * The column names follow the live `absence_billets` table, which carries BOTH
+ * a required unique `billet_code` and the printable `verification_code` — the
+ * app writes the same code into both.
  */
 export interface AbsenceBillet {
   id: string;
   /** attendance.id the ticket was generated from, null for a manual one. */
   attendanceId: string | null;
+  /** students.id, when the attendance row recorded an individual target. */
+  studentId: string | null;
   studentName: string;
   className: string | null;
-  program: string | null;
-  training: string | null;
   /** Course / subject printed on the ticket. */
-  course: string | null;
+  subject: string | null;
+  teacherName: string | null;
   absenceDate: string | null;
   /** Display window ("08:00 - 10:00"). */
-  absenceTime: string | null;
+  timeSlot: string | null;
   /** Unique verification code printed on the ticket. */
   code: string;
   createdAt: string;
@@ -2139,19 +2475,21 @@ export interface AbsenceBillet {
 interface AbsenceBilletRow {
   id: string;
   attendance_id: string | null;
+  student_id: string | null;
   student_name: string;
   class_name: string | null;
-  program: string | null;
-  training: string | null;
-  course: string | null;
+  subject: string | null;
+  teacher_name: string | null;
   absence_date: string | null;
+  time_slot: string | null;
   absence_time: string | null;
-  code: string;
+  verification_code: string | null;
+  billet_code: string | null;
   created_at: string;
 }
 
 const ABSENCE_BILLET_SELECT =
-  "id, attendance_id, student_name, class_name, program, training, course, absence_date, absence_time, code, created_at";
+  "id, attendance_id, student_id, student_name, class_name, subject, teacher_name, absence_date, time_slot, absence_time, verification_code, billet_code, created_at";
 
 const ABSENCE_BILLETS_MISSING =
   "The billet archive is not set up yet. Run supabase/absence-billets-migration.sql in the Supabase SQL Editor, reload the page, then try again.";
@@ -2162,11 +2500,16 @@ let absenceBilletsTable: boolean | null = null;
  * Runtime probe for the absence_billets table (supabase/absence-billets-
  * migration.sql). Reads degrade to an empty archive while it is missing; a
  * generation fails with the migration message instead of losing the ticket.
+ *
+ * The probe selects every column the archive reads, not just `id`: a database
+ * that ran the pre-`subject` revision of the migration has the table but not
+ * these columns, and PostgREST would reject the whole query (42703) instead of
+ * showing the actionable message.
  */
 async function hasAbsenceBilletsTable(): Promise<boolean> {
   if (absenceBilletsTable !== null) return absenceBilletsTable;
   const { error } = await withTimeout(
-    supabase.from("absence_billets").select("id").limit(0),
+    supabase.from("absence_billets").select(ABSENCE_BILLET_SELECT).limit(0),
     8000,
   );
   absenceBilletsTable = !error;
@@ -2177,14 +2520,14 @@ function absenceBilletFromRow(row: AbsenceBilletRow): AbsenceBillet {
   return {
     id: row.id,
     attendanceId: row.attendance_id ?? null,
+    studentId: row.student_id ?? null,
     studentName: row.student_name,
     className: row.class_name ?? null,
-    program: row.program ?? null,
-    training: row.training ?? null,
-    course: row.course ?? null,
+    subject: row.subject ?? null,
+    teacherName: row.teacher_name ?? null,
     absenceDate: row.absence_date ?? null,
-    absenceTime: row.absence_time ?? null,
-    code: row.code,
+    timeSlot: row.time_slot || row.absence_time || null,
+    code: row.verification_code || row.billet_code || "",
     createdAt: row.created_at,
   };
 }
@@ -2207,7 +2550,13 @@ export async function listAbsenceBillets(): Promise<AbsenceBillet[]> {
 /** Fields the ticket dialog snapshots out of an attendance row. */
 export type AbsenceBilletInput = Omit<AbsenceBillet, "id" | "createdAt">;
 
-/** Stores one generated ticket and returns the saved row (with its id). */
+/**
+ * Stores one generated ticket and returns the saved row (with its id).
+ *
+ * `billet_code` is the table's NOT NULL + UNIQUE column and
+ * `verification_code` is the printed one; both receive the same generated
+ * code so the archive can be read by either name.
+ */
 export async function saveAbsenceBillet(
   input: AbsenceBilletInput,
 ): Promise<AbsenceBillet> {
@@ -2219,14 +2568,15 @@ export async function saveAbsenceBillet(
       .from("absence_billets")
       .insert({
         attendance_id: input.attendanceId,
+        student_id: input.studentId,
         student_name: input.studentName,
         class_name: input.className,
-        program: input.program,
-        training: input.training,
-        course: input.course,
+        subject: input.subject,
+        teacher_name: input.teacherName,
         absence_date: input.absenceDate,
-        absence_time: input.absenceTime,
-        code: input.code,
+        time_slot: input.timeSlot,
+        verification_code: input.code,
+        billet_code: input.code,
       })
       .select(ABSENCE_BILLET_SELECT)
       .single(),
@@ -2235,11 +2585,151 @@ export async function saveAbsenceBillet(
   return absenceBilletFromRow(data as unknown as AbsenceBilletRow);
 }
 
+export interface BilletSessionContext {
+  subject: string | null;
+  teacherName: string | null;
+}
+
+/**
+ * Class labels come from two places that punctuate differently — the branch
+ * list writes "BTS · Contrôle qualité", the attendance/branch snapshot may say
+ * "BTS - Contrôle qualité" — so separators collapse before comparing.
+ */
+function normalizeBilletLabel(value: string | null | undefined): string {
+  return (value ?? "")
+    .toLocaleLowerCase()
+    .replace(/[·•\-–—]/g, " ")
+    .replace(/['’`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Comparison key for a class label: the planning row may name the branch
+ * ("CAP · Vendeur caissier étalagiste") while the attendance snapshot only
+ * carries the training ("Vendeur caissier étalagiste"), so a leading branch
+ * code is dropped and punctuation folded before comparing.
+ */
+function billetClassKey(value: string | null | undefined): string {
+  return normalizeBilletLabel(value).replace(/^(cap|btp|bts)\s+/, "");
+}
+
+/** Start/end clock values of a "08:00 - 10:00" (or single "08:00") window. */
+function clockWindow(value: string | null | undefined): [string, string] | null {
+  const text = (value ?? "").trim();
+  if (!text) return null;
+  const parts = text.split(/\s*[–-]\s*/).filter(Boolean);
+  const clock = (part: string) => {
+    const match = /^(\d{1,2}):(\d{2})/.exec(part);
+    return match ? `${match[1].padStart(2, "0")}:${match[2]}` : "";
+  };
+  const from = clock(parts[0] ?? "");
+  if (!from) return null;
+  return [from, clock(parts[1] ?? "")];
+}
+
+/** True when the session starts at the same clock time as the absence. */
+function sameStart(
+  sessionTime: string | null,
+  absenceWindow: [string, string] | null,
+): boolean {
+  if (!absenceWindow) return false;
+  const sessionWindow = clockWindow(sessionTime);
+  return sessionWindow != null && sessionWindow[0] === absenceWindow[0];
+}
+
+/**
+ * Subject and teacher for a generated ticket.
+ *
+ * `attendance` carries neither, so the class's planning is read for that day.
+ * The class is matched on the training part of its label (planning rows may
+ * prefix the branch code), and when several sessions share the class the
+ * absence's own time window narrows them down. The answer is used only when it
+ * is unambiguous: a blank teacher is preferred over printing a wrong name on a
+ * signed document.
+ */
+export async function resolveBilletContext(
+  className: string | null,
+  date: string | null,
+  timeSlot?: string | null,
+  program?: string | null,
+  training?: string | null,
+): Promise<BilletSessionContext> {
+  const day = date?.slice(0, 10) ?? "";
+  const keys = new Set(
+    [className, training, program, program && training ? `${program} ${training}` : null]
+      .map((value) => billetClassKey(value))
+      .filter(Boolean),
+  );
+  if (keys.size === 0 || !day) return { subject: null, teacherName: null };
+  // Without class_name/session_time the session cannot be matched at all; the
+  // ticket then keeps its class label and a blank teacher.
+  if (!(await hasPlanningClassTimeColumns())) {
+    return { subject: null, teacherName: null };
+  }
+
+  const { data, error } = await withTimeout(
+    supabase
+      .from("planning")
+      .select("course, teacher_id, class_name, session_time")
+      .eq("date", day),
+  );
+  if (error) throw new Error(error.message);
+
+  let matches = ((data ?? []) as {
+    course: string | null;
+    teacher_id: string | null;
+    class_name: string | null;
+    session_time: string | null;
+  }[]).filter((row) => keys.has(billetClassKey(row.class_name)));
+
+  // A class can have several sessions in one day; the absence's own window
+  // picks the right one without guessing.
+  if (matches.length > 1) {
+    const window = clockWindow(timeSlot);
+    const byTime = window ? matches.filter((row) => sameStart(row.session_time, window)) : [];
+    if (byTime.length === 1) matches = byTime;
+  }
+
+  // Still ambiguous only when the day holds distinct sessions: identical
+  // subject and teacher across all of them is still a safe answer.
+  if (matches.length > 1) {
+    const subjects = new Set(matches.map((row) => row.course?.trim() || ""));
+    const teachers = new Set(matches.map((row) => row.teacher_id ?? ""));
+    if (subjects.size !== 1 || teachers.size !== 1) {
+      return { subject: null, teacherName: null };
+    }
+  }
+
+  if (matches.length === 0) return { subject: null, teacherName: null };
+  const [session] = matches;
+
+  let teacherName: string | null = null;
+  if (session.teacher_id) {
+    const { data: teacher, error: teacherError } = await withTimeout(
+      supabase
+        .from("teachers")
+        .select("full_name")
+        .eq("id", session.teacher_id)
+        .maybeSingle(),
+    );
+    if (teacherError) throw new Error(teacherError.message);
+    teacherName =
+      (teacher as { full_name: string } | null)?.full_name ?? null;
+  }
+
+  return { subject: session.course?.trim() || null, teacherName };
+}
+
 // ---------------------------------------------------------------- courses
 
 interface CourseRow {
   id: string;
   title: string;
+  /** Material (matière) the course is taught under. Optional schema. */
+  subject: string | null;
+  /** Exact branch_materials row (supabase/courses-material-id-migration.sql). */
+  material_id?: string | null;
   description: string | null;
   program_id: string | null;
   training_id: string | null;
@@ -2317,6 +2807,8 @@ function courseFromRow(row: CourseRow): TeacherCourseRecord {
   return {
     id: row.id,
     teacherId: row.teacher_id ?? "",
+    subject: row.subject ?? undefined,
+    materialId: row.material_id ?? undefined,
     program: row.programs?.code ?? "",
     training: row.trainings?.name ?? "",
     programId: row.program_id ?? undefined,
@@ -2399,14 +2891,25 @@ async function uploadToCourseBucket(
   contentType: string | undefined,
   label: string,
 ): Promise<string> {
-  const { error } = await withTimeout(
-    supabase.storage.from(bucket).upload(filePath, body, {
-      cacheControl: "3600",
-      contentType,
-      upsert: false,
-    }),
-  );
-  if (error) throw courseStorageUploadError(error, bucket, label);
+  try {
+    const { error } = await withTimeout(
+      supabase.storage.from(bucket).upload(filePath, body, {
+        cacheControl: "3600",
+        contentType,
+        upsert: false,
+      }),
+      UPLOAD_TIMEOUT_MS,
+    );
+    if (error) throw courseStorageUploadError(error, bucket, label);
+  } catch (error) {
+    // withTimeout rejects with the query wording; say what actually happened.
+    if (error instanceof Error && /timed out/i.test(error.message)) {
+      throw new Error(
+        `${label} upload failed: the transfer took longer than 15 minutes. Check your connection and try again.`,
+      );
+    }
+    throw error;
+  }
   return supabase.storage.from(bucket).getPublicUrl(filePath).data.publicUrl;
 }
 
@@ -2472,6 +2975,35 @@ async function hasCourseMaterialsColumn(): Promise<boolean> {
   return courseMaterialsColumnPromise;
 }
 
+// `courses.subject` (the matière) is added by
+// supabase/course-subject-migration.sql. Probed once per app load; a write that
+// names a material on a database without the column gets the migration hint
+// instead of silently dropping the link.
+let courseSubjectColumnPromise: Promise<boolean> | null = null;
+
+async function hasCourseSubjectColumn(): Promise<boolean> {
+  if (!courseSubjectColumnPromise) {
+    courseSubjectColumnPromise = hasColumn("courses", "subject").catch(
+      () => false,
+    );
+  }
+  return courseSubjectColumnPromise;
+}
+
+// `courses.material_id` (supabase/courses-material-id-migration.sql) is the
+// clean reference to a branch_materials row. Optional schema: without the
+// column the `subject` snapshot still links the course, so the save proceeds.
+let courseMaterialIdColumnPromise: Promise<boolean> | null = null;
+
+async function hasCourseMaterialIdColumn(): Promise<boolean> {
+  if (!courseMaterialIdColumnPromise) {
+    courseMaterialIdColumnPromise = hasColumn("courses", "material_id").catch(
+      () => false,
+    );
+  }
+  return courseMaterialIdColumnPromise;
+}
+
 // ------------------------------------------------- course detail capabilities
 //
 // Retired: the courses metadata columns (subtitle, level, duration, format,
@@ -2510,13 +3042,29 @@ export async function listTeacherCourses(
 export async function saveTeacherCourse(
   record: TeacherCourseRecord,
 ): Promise<void> {
-  const { programId, trainingId } = await courseTargetIds(record);
+  // A class lookup is best-effort: if it is slow or fails, the save still
+  // attempts to resolve the pair from the record's ids/names. The result is
+  // validated below — a course row without program_id/training_id is listed for
+  // its teacher but never reaches the student portal.
+  let programId = "";
+  let trainingId = "";
+  try {
+    ({ programId, trainingId } = await courseTargetIds(record));
+  } catch {
+    // Only a UUID or NULL may reach Postgres; the guard below reports the
+    // actionable error instead of writing a half-scoped row.
+  }
+  if (!isUuid(programId) || !isUuid(trainingId)) {
+    throw new Error(
+      "A course must belong to a program and a training. Select both before saving. / Un cours doit appartenir à un programme et à une formation. Sélectionnez les deux avant d'enregistrer.",
+    );
+  }
   const payload: Record<string, unknown> = {
     id: record.id,
     title: record.name,
     description: record.description ?? null,
-    program_id: programId || null,
-    training_id: trainingId || null,
+    program_id: programId,
+    training_id: trainingId,
     teacher_id: record.teacherId,
     thumbnail_url: record.thumbnail ?? null,
     published_at: record.published ?? null,
@@ -2531,6 +3079,26 @@ export async function saveTeacherCourse(
       payload.materials = record.materials;
     }
   }
+  // The material link is what the student Cours filter groups by, so it is
+  // never silently dropped: without the column the save fails with the exact
+  // migration to run. An empty value still clears it when the column exists.
+  const subject = record.subject?.trim() ?? "";
+  const hasSubjectColumn = await hasCourseSubjectColumn();
+  if (subject && !hasSubjectColumn) {
+    throw new Error(
+      "The courses.subject column is missing. Run supabase/course-subject-migration.sql in the Supabase SQL Editor, then reload.",
+    );
+  }
+  if (hasSubjectColumn) payload.subject = subject || null;
+  // `material_id` is the clean curriculum reference the student filter groups
+  // by. It is an optional column: the `subject` snapshot above still links the
+  // course when the migration has not run, so a save never fails over it.
+  const materialId = isUuid(record.materialId ?? "")
+    ? (record.materialId ?? "").trim()
+    : "";
+  if (await hasCourseMaterialIdColumn()) {
+    payload.material_id = materialId || null;
+  }
   // Course-detail metadata maps straight onto its columns. All six are part of
   // the schema, so they are always written; an emptied field is written as null
   // so clearing the input actually clears the stored value.
@@ -2540,12 +3108,18 @@ export async function saveTeacherCourse(
   payload.format = record.format ?? null;
   payload.syllabus = record.syllabus ?? null;
   payload.skills = record.skills ?? null;
-  const { error } = await withTimeout(
-    supabase.from("courses").upsert(payload, {
-      onConflict: "id",
-    }),
-  );
-  if (error) throw new Error(error.message);
+  // Report the real PostgREST message at once rather than letting the form sit
+  // on "Saving…" until a generic timeout fires.
+  try {
+    const { error } = await withTimeout(
+      supabase.from("courses").upsert(payload, {
+        onConflict: "id",
+      }),
+    );
+    if (error) throw new Error(error.message);
+  } catch (err) {
+    throw new Error(err instanceof Error ? err.message : "The course could not be saved.");
+  }
 }
 
 export interface TeacherCourseAssignment {
@@ -2721,6 +3295,69 @@ export async function teacherCourseAssignment(
   return empty;
 }
 
+export interface TeacherTeachingContext {
+  /** Resolved class ("BTS" / "Commerce international"), empty when unknown. */
+  program: string;
+  training: string;
+  programId: string;
+  trainingId: string;
+  /** Materials (matières) assigned to this teacher in any class. */
+  materials: string[];
+  /** True when the teacher demonstrably teaches something: a profile class, a
+   *  class material, or at least one planning session. Transverse teachers
+   *  (English, French, Arabic) have no program/training on their profile but
+   *  are staffed through `branch_materials` / `planning`, so the course form
+   *  must not claim they have no assignment. */
+  hasAssignment: boolean;
+}
+
+/**
+ * Everything the Add Course form needs about what a teacher actually teaches.
+ * `teachers.program`/`training` are text columns and are often NULL for
+ * transverse teachers, so the class materials and the planning rows are also
+ * consulted. Each lookup is independent: a missing/optional table only drops
+ * its own evidence instead of failing the whole context.
+ */
+export async function resolveTeacherTeachingContext(
+  teacherId: string,
+): Promise<TeacherTeachingContext> {
+  const [assignment, materials, planningHit] = await Promise.all([
+    teacherCourseAssignment(teacherId).catch(() => null),
+    listBranchMaterials().catch(() => [] as BranchMaterialRecord[]),
+    withTimeout(
+      supabase.from("planning").select("id").eq("teacher_id", teacherId).limit(1),
+    )
+      .then(({ data }) => (data ?? []).length > 0)
+      .catch(() => false),
+  ]);
+
+  // `listBranchMaterials()` returns every material of every class, so this is
+  // the teacher's real assignment list, not just their own class's catalog.
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const material of materials) {
+    if (material.teacherId !== teacherId) continue;
+    const name = material.name.trim();
+    const key = normalizeCourseName(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+  }
+
+  return {
+    program: assignment?.program ?? "",
+    training: assignment?.training ?? "",
+    programId: assignment?.programId ?? "",
+    trainingId: assignment?.trainingId ?? "",
+    materials: names,
+    hasAssignment: Boolean(
+      (assignment?.program && assignment?.training) ||
+        names.length > 0 ||
+        planningHit,
+    ),
+  };
+}
+
 /**
  * Resolves the program/training FK targets for a course write. The logged-in
  * teacher's assignment (profile, else own courses) wins so the form can
@@ -2731,15 +3368,18 @@ export async function teacherCourseAssignment(
 async function courseTargetIds(
   record: TeacherCourseRecord,
 ): Promise<{ programId: string; trainingId: string }> {
+  // The Add Course form already carries the class it showed the teacher, so
+  // take those ids directly. Re-deriving them means several extra round-trips
+  // (profile, programs, trainings, own courses) before the insert can start.
+  if (isUuid(record.programId) && isUuid(record.trainingId)) {
+    return { programId: record.programId, trainingId: record.trainingId };
+  }
   const assignment = await teacherCourseAssignment(record.teacherId);
-  if (assignment.programId && assignment.trainingId) {
+  if (isUuid(assignment.programId) && isUuid(assignment.trainingId)) {
     return {
       programId: assignment.programId,
       trainingId: assignment.trainingId,
     };
-  }
-  if (record.programId && record.trainingId) {
-    return { programId: record.programId, trainingId: record.trainingId };
   }
   return resolveProgramTrainingIds(record.program, record.training);
 }
@@ -2839,6 +3479,245 @@ export async function importClassForTeacher(
     program: assignment.program,
     training: assignment.training,
   };
+}
+
+export interface TeacherAssignedClass {
+  /** Branch id, or a synthetic planning id when no branch row exists. */
+  id: string;
+  /** CAP / BTP / BTS badge. Empty when the branch has no level. */
+  level: BranchLevel | "";
+  /** Class / branch display name, e.g. "Agent d'entrepôt". */
+  name: string;
+  /** Program code and training name, used for the track column fallback. */
+  program: string;
+  training: string;
+  programId: string;
+  trainingId: string;
+  /** Materials (matières) this teacher teaches in this class. */
+  materials: string[];
+  /** Students enrolled in this class, alphabetically by name. */
+  students: Student[];
+}
+
+const CLASS_LEVEL_ORDER: Record<string, number> = { CAP: 0, BTP: 1, BTS: 2 };
+
+/** A student belongs to a class through the training FK, else the names. */
+function studentInAssignedClass(
+  student: Student,
+  entry: TeacherAssignedClass,
+): boolean {
+  if (entry.trainingId && student.trainingId) {
+    return entry.trainingId === student.trainingId;
+  }
+  const training = entry.training || entry.name;
+  if (!training || !student.training) return false;
+  if (!subjectNamesMatch(student.training, training)) return false;
+  if (!entry.program || !student.program) return true;
+  return subjectNamesMatch(student.program, entry.program);
+}
+
+/**
+ * Every class the logged-in teacher is actually staffed in, with the materials
+ * they teach there and the students enrolled.
+ *
+ * The source of truth is `branch_materials`: a row is the teacher's assignment
+ * to one class, so only branches that own at least one of their materials are
+ * returned — never another class of the same program. The teacher id is the
+ * primary match; the joined teacher name is the fallback for legacy rows whose
+ * `teacher_id` was never written. `planning` is a secondary source: a class
+ * with a scheduled session for this teacher is included even when no
+ * `branch_materials` row was duplicated for it, and its course becomes the
+ * material tag. Planning rows for another teacher are ignored, and a planning
+ * row that cannot be tied to a training/class is skipped rather than guessed.
+ *
+ * Classes are ordered CAP → BTP → BTS then by name so the page always opens on
+ * the teacher's first assigned class deterministically.
+ */
+export async function teacherAssignedClasses(
+  teacherId: string,
+  teacherName = "",
+): Promise<TeacherAssignedClass[]> {
+  const [branches, materials, planning, students, trainings, programs] =
+    await Promise.all([
+      listBranches().catch(() => [] as BranchRecord[]),
+      listBranchMaterials().catch(() => [] as BranchMaterialRecord[]),
+      listPlanning().catch(() => [] as PlanningRecord[]),
+      listStudents(),
+      listTrainings().catch(() => [] as TrainingRow[]),
+      listPrograms().catch(() => [] as ProgramRow[]),
+    ]);
+
+  const programCodeById = new Map(programs.map((p) => [p.id, p.code]));
+  const trainingNameById = new Map(trainings.map((t) => [t.id, t.name]));
+  const branchById = new Map(branches.map((b) => [b.id, b]));
+  const teacherKey = normalizeCourseName(teacherName);
+
+  const classes = new Map<string, TeacherAssignedClass>();
+
+  const addMaterial = (entry: TeacherAssignedClass, name: string) => {
+    const label = name.trim();
+    const key = normalizeCourseName(label);
+    if (!key) return;
+    if (entry.materials.some((m) => normalizeCourseName(m) === key)) return;
+    entry.materials.push(label);
+  };
+
+  const ensureBranch = (branch: BranchRecord): TeacherAssignedClass => {
+    const existing = classes.get(branch.id);
+    if (existing) return existing;
+    const entry: TeacherAssignedClass = {
+      id: branch.id,
+      level: branch.level,
+      name: branch.name,
+      program: branch.programCode || programCodeById.get(branch.programId) || "",
+      training: trainingNameById.get(branch.trainingId) ?? branch.name,
+      programId: branch.programId,
+      trainingId: branch.trainingId,
+      materials: [],
+      students: [],
+    };
+    classes.set(branch.id, entry);
+    return entry;
+  };
+
+  // 1. Materials assigned to this teacher. The name fallback only matters for
+  // legacy rows; a blank teacherName never matches everyone.
+  for (const material of materials) {
+    const matchesTeacher =
+      material.teacherId === teacherId ||
+      (Boolean(teacherKey) &&
+        normalizeCourseName(material.teacherName) === teacherKey);
+    if (!matchesTeacher) continue;
+    const branch = branchById.get(material.branchId);
+    if (!branch) continue;
+    addMaterial(ensureBranch(branch), material.name);
+  }
+
+  // 2. Planning sessions as the secondary assignment source. A branch is
+  // matched by training FK first, then by its class/training label; when no
+  // branch row exists (optional branches schema) a synthetic class is built
+  // from the training/program ids so the session is not lost.
+  const findBranch = (session: PlanningRecord): BranchRecord | null => {
+    if (session.trainingId) {
+      const byId = branches.find((b) => b.trainingId === session.trainingId);
+      if (byId) return byId;
+    }
+    const label = session.className?.trim();
+    if (!label) return null;
+    return (
+      branches.find((b) => {
+        const training = trainingNameById.get(b.trainingId) ?? "";
+        return (
+          subjectNamesMatch(b.name, label) ||
+          (Boolean(training) && subjectNamesMatch(training, label))
+        );
+      }) ?? null
+    );
+  };
+
+  for (const session of planning) {
+    if (session.teacherId !== teacherId) continue;
+    let entry: TeacherAssignedClass | null = null;
+    const branch = findBranch(session);
+    if (branch) {
+      entry = ensureBranch(branch);
+    } else if (session.trainingId || session.className?.trim()) {
+      const key = session.trainingId
+        ? `training:${session.trainingId}`
+        : `label:${normalizeCourseName(session.className)}`;
+      entry = classes.get(key) ?? null;
+      if (!entry) {
+        const program =
+          (session.programId && programCodeById.get(session.programId)) || "";
+        const training =
+          (session.trainingId && trainingNameById.get(session.trainingId)) ||
+          session.className?.trim() ||
+          "";
+        if (!training) continue;
+        entry = {
+          id: key,
+          level: branchLevelOf(program),
+          name: training,
+          program,
+          training,
+          programId: session.programId ?? "",
+          trainingId: session.trainingId ?? "",
+          materials: [],
+          students: [],
+        };
+        classes.set(key, entry);
+      }
+    }
+    if (!entry) continue;
+    addMaterial(entry, session.course ?? "");
+  }
+
+  // 3. Enrolled students, matched by training FK first so a renamed training
+  // still resolves, then by the normalized names for legacy rows.
+  for (const entry of classes.values()) {
+    entry.students = students
+      .filter((student) => studentInAssignedClass(student, entry))
+      .sort((a, b) => (a.fullName ?? "").localeCompare(b.fullName ?? ""));
+    entry.materials.sort((a, b) => a.localeCompare(b));
+  }
+
+  // A class only belongs on the teacher's page when at least one material of
+  // the class is theirs. Planning sessions whose course is blank therefore drop
+  // out instead of showing an empty class nobody assigned them.
+  return [...classes.values()]
+    .filter((entry) => entry.materials.length > 0)
+    .sort((a, b) => {
+      const level =
+        (CLASS_LEVEL_ORDER[a.level] ?? 9) - (CLASS_LEVEL_ORDER[b.level] ?? 9);
+      return level || a.name.localeCompare(b.name);
+    });
+}
+
+/**
+ * Whole-word ERP/SAP test: "ERP Consulting" and "SAP consulting" match, while a
+ * material whose name merely contains those letters ("Enterprise Reporting")
+ * does not. The material names are free text typed by the operator.
+ */
+function isErpSapMaterial(name: string | null | undefined): boolean {
+  const key = normalizeCourseName(name);
+  return /(^| )(erp|sap)( |$)/.test(key);
+}
+
+export interface TeacherExamClass extends TeacherAssignedClass {
+  /** Materials of this class that name the teacher's ERP/SAP discipline. */
+  examMaterials: string[];
+}
+
+/**
+ * The classes the Create Exam picker may scope an exam to.
+ *
+ * A multi-class teacher (Lobna Ouertani teaches "ERP Consulting" in CAP, BTP
+ * and BTS) must be able to say which class an exam belongs to, so the source is
+ * `teacherAssignedClasses()` — `branch_materials` (teacher id, normalized-name
+ * fallback) plus `planning` — never `teachers.program`/`training`, which are
+ * NULL on live rows.
+ *
+ * The picker is narrowed to the classes where one of this teacher's ERP/SAP
+ * materials is assigned: the ERP/SAP discipline is the one the operator staffs
+ * across levels, and an exam stamped with the wrong level would leak into
+ * another class's student portal. Teachers with no ERP/SAP material at all keep
+ * every class they are staffed in, so the field is not dead for other
+ * disciplines.
+ *
+ * Ordered CAP → BTP → BTS then by class name (inherited), so the first entry is
+ * a stable default.
+ */
+export async function teacherExamClasses(
+  teacherId: string,
+  teacherName = "",
+): Promise<TeacherExamClass[]> {
+  const classes = await teacherAssignedClasses(teacherId, teacherName);
+  const scoped = classes.map((entry) => ({
+    ...entry,
+    examMaterials: entry.materials.filter((name) => isErpSapMaterial(name)),
+  }));
+  const erpClasses = scoped.filter((entry) => entry.examMaterials.length > 0);
+  return erpClasses.length > 0 ? erpClasses : scoped;
 }
 
 // ----------------------------------------------------------- course reviews
@@ -2967,6 +3846,18 @@ interface ExamRow {
   semester?: string | null;
   file_name: string | null;
   attachment_url?: string | null;
+  // Optional class scope written by the Create Exam class picker (see
+  // supabase/exams-class-migration.sql). `select *` returns whatever exists, so
+  // reading them cannot break a query; they are only written when probed.
+  branch_id?: string | null;
+  program_id?: string | null;
+  training_id?: string | null;
+  // Optional matière links some databases carry (the app itself never writes
+  // them). `select *` returns whatever exists, so reading them cannot break a
+  // query; they are only ever used as a hint for the matière of an exam.
+  // `course` is deliberately ignored: it holds a course title, not a matière.
+  subject?: string | null;
+  material?: string | null;
 }
 
 function examFromRow(row: ExamRow): ExamRecord {
@@ -2980,6 +3871,10 @@ function examFromRow(row: ExamRow): ExamRecord {
     type: row.type ?? undefined,
     duration: row.duration ?? undefined,
     semester: row.semester ?? undefined,
+    subject: (row.subject ?? row.material) || undefined,
+    branchId: row.branch_id ?? undefined,
+    programId: row.program_id ?? undefined,
+    trainingId: row.training_id ?? undefined,
     attachment: row.file_name ?? undefined,
     attachmentUrl: row.attachment_url ?? undefined,
   };
@@ -3077,6 +3972,264 @@ export async function listExamsForStudent(
   ).map(examFromRow);
 }
 
+/**
+ * Everything the student's exams page needs for one class.
+ *
+ * Exams are class snapshots (`program` + `training` text), which is enough for
+ * the class's own teachers but hides the transverse modules: an English or
+ * Warehouse & Logistics teacher usually stamps their own specialization on the
+ * row, or leaves the snapshot blank. So an exam is also visible when its teacher
+ * holds a material of the student's branch in `branch_materials` — exactly the
+ * assignment the class file and My Class page read.
+ *
+ * Each exam is tagged with the matières it belongs to: a stored subject wins,
+ * otherwise the materials of its teacher. `materials` is the class catalog
+ * (branch materials merged with any distinct exam subjects, alias-deduped) so
+ * the page can list every matière even when it has no exam yet.
+ */
+export interface StudentExamEntry extends ExamRecord {
+  /** Matières of the class this exam belongs to; empty when unresolved. */
+  materials: string[];
+}
+
+export interface StudentExamFeed {
+  exams: StudentExamEntry[];
+  /** Alias-deduped matières of the class, alphabetically sorted. */
+  materials: string[];
+}
+
+export interface StudentExamScope {
+  program: string;
+  training: string;
+  programId?: string;
+  trainingId?: string;
+}
+
+interface StudentClassMaterials {
+  branchMaterials: BranchMaterialRecord[];
+  /** Matières the class's teachers are assigned to in `branch_materials`. */
+  teacherIds: Set<string>;
+  /** Teacher id -> ids of the branches they are staffed in. */
+  teacherBranches: Map<string, Set<string>>;
+  /** Every known branch, used to resolve an exam's class snapshot. */
+  branches: BranchRecord[];
+}
+
+/**
+ * The `branch_materials` catalog of the student's class. Both the FK and the
+ * normalized training name are tried, because legacy branches often have no
+ * training_id; a catalog that cannot be read only means no transverse exams.
+ * The full material table is read once: the student's class slice and the
+ * teacher -> branch map used to keep multi-class exams scoped come from it.
+ * `planning` is the secondary staffing source, exactly like
+ * `teacherAssignedClasses()`, so a class a teacher only has timetable sessions
+ * in still counts as theirs when deciding whether an exam is class-scoped.
+ */
+async function resolveStudentClassMaterials(
+  scope: StudentExamScope,
+): Promise<StudentClassMaterials> {
+  const training = scope.training?.trim() ?? "";
+  const trainingKey = normalizeCourseName(training);
+
+  const [branches, allMaterials, planning] = await Promise.all([
+    listBranches().catch(() => [] as BranchRecord[]),
+    listBranchMaterials().catch(() => [] as BranchMaterialRecord[]),
+    listPlanning().catch(() => [] as PlanningRecord[]),
+  ]);
+  const branch =
+    branches.find(
+      (candidate) =>
+        (Boolean(scope.trainingId) &&
+          candidate.trainingId === scope.trainingId) ||
+        (Boolean(trainingKey) &&
+          subjectNamesMatch(candidate.name, training) &&
+          (!scope.programId ||
+            !candidate.programId ||
+            candidate.programId === scope.programId)),
+    ) ?? null;
+  const branchMaterials = branch
+    ? allMaterials.filter((material) => material.branchId === branch.id)
+    : [];
+  const teacherIds = new Set(
+    branchMaterials
+      .map((material) => material.teacherId)
+      .filter((id): id is string => Boolean(id)),
+  );
+
+  const teacherBranches = new Map<string, Set<string>>();
+  const addTeacherBranch = (teacherId: string | null, branchId: string) => {
+    if (!teacherId) return;
+    const assigned = teacherBranches.get(teacherId) ?? new Set<string>();
+    assigned.add(branchId);
+    teacherBranches.set(teacherId, assigned);
+  };
+  for (const material of allMaterials) {
+    addTeacherBranch(material.teacherId, material.branchId);
+  }
+  // Planning sessions only carry a class label (legacy rows have no
+  // training_id), so the branch is matched by training FK then by name.
+  for (const session of planning) {
+    if (!session.teacherId) continue;
+    const label = session.className?.trim() ?? "";
+    const sessionBranch =
+      (session.trainingId
+        ? branches.find(
+            (candidate) => candidate.trainingId === session.trainingId,
+          )
+        : undefined) ??
+      (label
+        ? branches.find((candidate) =>
+            subjectNamesMatch(candidate.name, label),
+          )
+        : undefined);
+    if (sessionBranch) addTeacherBranch(session.teacherId, sessionBranch.id);
+  }
+
+  return { branchMaterials, teacherIds, teacherBranches, branches };
+}
+
+/**
+ * True when the exam names one of its teacher's own classes. A teacher staffed
+ * in several branches (ERP/SAP is taught in CAP, BTP and BTS) must not leak a
+ * CAP exam into the other levels, so a class snapshot that resolves to one of
+ * their branches is authoritative. Rows whose snapshot names no assigned branch
+ * (blank, or a legacy profile-level class) keep the transverse fallback.
+ */
+function examNamesAssignedClass(
+  exam: ExamRecord,
+  branches: BranchRecord[],
+  teacherBranches: Map<string, Set<string>>,
+): boolean {
+  if (!exam.teacherId) return false;
+  const assigned = teacherBranches.get(exam.teacherId);
+  if (!assigned || assigned.size === 0) return false;
+  const snapshot = branches.find(
+    (candidate) =>
+      (Boolean(exam.trainingId) && candidate.trainingId === exam.trainingId) ||
+      (Boolean(exam.training?.trim()) &&
+        subjectNamesMatch(candidate.name, exam.training)),
+  );
+  return Boolean(snapshot && assigned.has(snapshot.id));
+}
+
+/**
+ * Tags each exam with the matières of the class it belongs to, and returns the
+ * class's matière catalog: the branch list is authoritative, distinct exam
+ * subjects are merged in so a module that only exists on an exam row is still
+ * offered. Shared by the exams page and the exam-scores page so both list and
+ * filter matières identically.
+ */
+function tagExamsWithMaterials(
+  exams: ExamRecord[],
+  { branchMaterials, teacherIds }: StudentClassMaterials,
+): StudentExamFeed {
+  const catalog = new Map<string, string>();
+  const addMaterial = (name: string | undefined) => {
+    const label = (name ?? "").trim();
+    const key = subjectAliasKey(label);
+    if (!key || catalog.has(key)) return;
+    catalog.set(key, label);
+  };
+  for (const material of branchMaterials) addMaterial(material.name);
+  for (const exam of exams) addMaterial(exam.subject);
+
+  const materials = [...catalog.values()].sort((a, b) => a.localeCompare(b));
+
+  const tagged: StudentExamEntry[] = exams.map((exam) => {
+    const found = new Set<string>();
+    const explicit = exam.subject?.trim();
+    // 1. The exam's own subject/material tag, when the row carries one.
+    if (explicit) {
+      for (const label of materials) {
+        if (subjectNamesMatch(label, explicit)) found.add(label);
+      }
+    }
+    // 2. Otherwise the materials this exam's teacher is assigned in the class.
+    if (
+      found.size === 0 &&
+      Boolean(exam.teacherId) &&
+      teacherIds.has(exam.teacherId)
+    ) {
+      for (const material of branchMaterials) {
+        if (material.teacherId !== exam.teacherId) continue;
+        found.add(
+          materials.find((label) => subjectNamesMatch(label, material.name)) ??
+            material.name,
+        );
+      }
+    }
+    return { ...exam, materials: [...found] };
+  });
+
+  return { exams: tagged, materials };
+}
+
+export async function listExamsForStudentClass(
+  scope: StudentExamScope,
+): Promise<StudentExamFeed> {
+  const program = scope.program?.trim() ?? "";
+  const training = scope.training?.trim() ?? "";
+
+  const classMaterials = await resolveStudentClassMaterials(scope);
+
+  const allExams = await listExams();
+  const visible = allExams.filter((exam) => {
+    // Same class by normalized name (containment allowed, so a "BTS · …"
+    // snapshot still matches its bare training). Byte-exact comparison used to
+    // hide exams whose snapshot was spelled differently. A blank program on a
+    // legacy row never blocks the training match.
+    const sameClass =
+      subjectNamesMatch(exam.training, training) &&
+      (!exam.program?.trim() ||
+        !program ||
+        subjectNamesMatch(exam.program, program));
+    // Newer rows also carry the class FK, so a renamed training still resolves.
+    const sameTrainingById =
+      Boolean(scope.trainingId) &&
+      Boolean(exam.trainingId) &&
+      exam.trainingId === scope.trainingId;
+    if (sameClass || sameTrainingById) return true;
+    // An exam that names another of its teacher's classes belongs to that
+    // class only. A teacher staffed in several branches (ERP/SAP is taught in
+    // CAP, BTP and BTS) must not leak a CAP exam into the other levels.
+    if (
+      examNamesAssignedClass(
+        exam,
+        classMaterials.branches,
+        classMaterials.teacherBranches,
+      )
+    ) {
+      return false;
+    }
+    // A blank or legacy snapshot keeps the transverse fallback: an English or
+    // logistics teacher's exam stays visible to every class they teach.
+    return Boolean(exam.teacherId) && classMaterials.teacherIds.has(exam.teacherId);
+  });
+
+  return tagExamsWithMaterials(visible, classMaterials);
+}
+
+/**
+ * The exams behind the student's grades, tagged with the matières of their
+ * class. Grades are the only rows that matter here, so unlike the exams page
+ * nothing is filtered out by class snapshot — a graded exam always keeps its
+ * score, even when its program/training text drifted.
+ */
+export async function listExamsForStudentScores(
+  ids: string[],
+  scope: StudentExamScope,
+): Promise<StudentExamFeed> {
+  const unique = [...new Set(ids.filter(Boolean))];
+  if (unique.length === 0) return { exams: [], materials: [] };
+
+  const [classMaterials, exams] = await Promise.all([
+    resolveStudentClassMaterials(scope),
+    listExamsByIds(unique),
+  ]);
+
+  return tagExamsWithMaterials(exams, classMaterials);
+}
+
 /** Loads the exams behind a set of grade rows (grades carry no FK to exams). */
 export async function listExamsByIds(ids: string[]): Promise<ExamRecord[]> {
   const unique = [...new Set(ids.filter(Boolean))];
@@ -3103,6 +4256,37 @@ function hasExamSemesterColumn(): Promise<boolean> {
   return examSemesterColumnPromise;
 }
 
+// The class picker additionally stores the chosen branch and its FK snapshots
+// (see supabase/exams-class-migration.sql). These columns are optional: the
+// program/training text snapshot already scopes the exam for students, so a
+// database without them keeps working — only the ids and the matière tag are
+// omitted. Probed once and cached like every other optional column.
+interface ExamClassColumns {
+  /** True when branch_id + program_id + training_id all exist. */
+  classIds: boolean;
+  /** True when exams.subject exists. */
+  subject: boolean;
+}
+
+let examClassColumnsPromise: Promise<ExamClassColumns> | null = null;
+
+function examClassColumns(): Promise<ExamClassColumns> {
+  if (!examClassColumnsPromise) {
+    examClassColumnsPromise = Promise.all([
+      hasColumn("exams", "branch_id"),
+      hasColumn("exams", "program_id"),
+      hasColumn("exams", "training_id"),
+      hasColumn("exams", "subject"),
+    ])
+      .then(([branchId, programId, trainingId, subject]) => ({
+        classIds: branchId && programId && trainingId,
+        subject,
+      }))
+      .catch(() => ({ classIds: false, subject: false }));
+  }
+  return examClassColumnsPromise;
+}
+
 export async function upsertExam(exam: ExamRecord): Promise<void> {
   let attachmentUrl: string | undefined;
   if (exam.attachmentUrl !== undefined) {
@@ -3118,6 +4302,8 @@ export async function upsertExam(exam: ExamRecord): Promise<void> {
     throw new Error(EXAM_SEMESTER_MISSING);
   }
 
+  const classColumns = await examClassColumns();
+
   const { error } = await withTimeout(
     supabase
       .from("exams")
@@ -3132,6 +4318,19 @@ export async function upsertExam(exam: ExamRecord): Promise<void> {
           type: exam.type ?? null,
           duration: exam.duration ?? null,
           ...(exam.semester !== undefined ? { semester: exam.semester } : {}),
+          ...(classColumns.classIds
+            ? {
+                // Synthetic planning ids ("training:…") are not UUIDs; the text
+                // snapshot still scopes those exams, so only real branch ids
+                // are written to the uuid columns.
+                branch_id: isUuid(exam.branchId) ? exam.branchId : null,
+                program_id: isUuid(exam.programId) ? exam.programId : null,
+                training_id: isUuid(exam.trainingId) ? exam.trainingId : null,
+              }
+            : {}),
+          ...(classColumns.subject && exam.subject !== undefined
+            ? { subject: exam.subject }
+            : {}),
           file_name: exam.attachment ?? null,
           // Omitted on databases that have not run the migration yet, so
           // exam saves without an attachment keep working there.
@@ -3179,6 +4378,19 @@ export async function listGrades(): Promise<GradeRecord[]> {
   return (await rows<GradeRow>("grades")).map(gradeFromRow);
 }
 
+/**
+ * One exam's recorded scores, filtered in the database. The grading page reads
+ * a single exam at a time, so it must not pull the whole `grades` table.
+ */
+export async function listGradesForExam(
+  examId: string,
+): Promise<GradeRecord[]> {
+  if (!examId) return [];
+  return (
+    await rows<GradeRow>("grades", { eq: { exam_id: examId } })
+  ).map(gradeFromRow);
+}
+
 /** The signed-in student's own grades, filtered in the database. */
 export async function listStudentGrades(
   studentId: string,
@@ -3201,16 +4413,30 @@ export async function countGradesForExam(examId: string): Promise<number> {
 }
 
 /**
- * Replaces all grades of one exam with the given scores (a blank input in
- * the grades table simply omits the student, which clears their grade).
+ * Writes the score matrix of one exam: every `(exam_id, student_id)` pair is
+ * scoped to the exam, and a blank input in the grades table simply omits the
+ * student, which clears their grade.
+ *
+ * `studentIds` is the roster that was just on screen. Passing it keeps the
+ * rewrite inside that roster: a grade recorded for a student of another class
+ * (or a stale row from a previous roster) is left untouched instead of being
+ * silently deleted. Omitting it keeps the old "replace every grade of the
+ * exam" behaviour. `grades` has no unique `(exam_id, student_id)` constraint on
+ * live databases, so this is a delete-then-insert rather than an upsert.
  */
 export async function saveGradesForExam(
   examId: string,
   scores: { studentId: string; score: number }[],
+  studentIds?: readonly string[],
 ): Promise<void> {
-  const { error: deleteError } = await withTimeout(
-    supabase.from("grades").delete().eq("exam_id", examId),
-  );
+  const scoped =
+    studentIds && studentIds.length > 0
+      ? supabase.from("grades").delete().eq("exam_id", examId).in(
+          "student_id",
+          [...studentIds],
+        )
+      : supabase.from("grades").delete().eq("exam_id", examId);
+  const { error: deleteError } = await withTimeout(scoped);
   if (deleteError) throw new Error(deleteError.message);
   if (scores.length === 0) return;
   const { error } = await withTimeout(
@@ -3412,8 +4638,8 @@ export type EventType = (typeof EVENT_TYPES)[number];
 /** The Storage bucket that holds event cover images. */
 const EVENT_COVERS_BUCKET = "event-covers";
 
-/** The Storage bucket that holds the university logo. */
-const UNIVERSITY_LOGO_BUCKET = "university-logo";
+/** The Storage bucket that holds the center logo (id is case-sensitive). */
+const CENTER_LOGO_BUCKET = "Logo";
 
 /** A partner on an event: a readable label and the page it links to. */
 export interface EventPartner {
@@ -3445,6 +4671,8 @@ export interface AppEvent {
    * refuse in that case rather than sending a column PostgREST would reject.
    */
   attendees: string[];
+  /** External registration form URL, empty when the event has no link. */
+  registrationUrl?: string;
   coverUrl: string;
   createdAt: string;
 }
@@ -3464,6 +4692,8 @@ interface EventRow {
   members: string[] | null;
   /** Absent on deployments created before the column was added. */
   attendees?: string[] | null;
+  /** Absent on deployments before the external registration migration. */
+  registration_url?: string | null;
   cover_url: string | null;
   created_at: string | null;
 }
@@ -3540,6 +4770,7 @@ function eventFromRow(row: EventRow): AppEvent {
     organizers: toStringArray(row.organizers),
     members: toStringArray(row.members),
     attendees: toStringArray(row.attendees),
+    registrationUrl: row.registration_url ?? "",
     coverUrl: row.cover_url ?? "",
     createdAt: row.created_at ?? "",
   };
@@ -3547,12 +4778,25 @@ function eventFromRow(row: EventRow): AppEvent {
 
 let eventsTablePromise: Promise<boolean> | null = null;
 let eventsLocationPromise: Promise<boolean> | null = null;
+let eventsRegistrationUrlPromise: Promise<boolean> | null = null;
 
 async function hasEventsLocationColumn(): Promise<boolean> {
   if (!eventsLocationPromise) {
     eventsLocationPromise = hasColumn("events", "location");
   }
   return eventsLocationPromise;
+}
+
+const EVENTS_REGISTRATION_URL_MISSING =
+  'The "events" table has no "registration_url" column. Add it by running supabase/events-registration-link-migration.sql.';
+
+async function hasEventsRegistrationUrlColumn(): Promise<boolean> {
+  if (!eventsRegistrationUrlPromise) {
+    eventsRegistrationUrlPromise = hasColumn("events", "registration_url").catch(
+      () => false,
+    );
+  }
+  return eventsRegistrationUrlPromise;
 }
 
 /** Probed once: a missing table is the common case until the SQL is applied. */
@@ -3597,6 +4841,11 @@ export async function saveEvent(
 ): Promise<AppEvent> {
   if (!(await hasEventsTable())) throw new Error(EVENTS_MISSING);
   const hasLocation = await hasEventsLocationColumn();
+  const hasRegistrationUrl = await hasEventsRegistrationUrlColumn();
+  const registrationUrl = values.registrationUrl?.trim() ?? "";
+  if (registrationUrl && !hasRegistrationUrl) {
+    throw new Error(EVENTS_REGISTRATION_URL_MISSING);
+  }
   const payload: Record<string, unknown> = {
     title: values.title,
     type: values.type,
@@ -3612,6 +4861,9 @@ export async function saveEvent(
   };
   if (hasLocation) {
     payload.location = values.location || null;
+  }
+  if (hasRegistrationUrl && values.registrationUrl !== undefined) {
+    payload.registration_url = registrationUrl || null;
   }
 
   const query = id
@@ -3712,13 +4964,15 @@ export async function setEventAttendance(
 }
 
 /**
- * Uploads the university logo to the 'university-logo' bucket and returns its
- * public URL, which the Settings page stores under the 'logo_url' key.
+ * Uploads the center logo to the 'Logo' bucket and returns its public URL, which
+ * the Settings page stores in `center_settings.logo_url`.
  *
  * Each upload gets a fresh UUID path and `upsert: false`, so replacing the logo
  * never overwrites the object the previous settings rows point at. Orphaned
  * objects are left in the bucket rather than deleted: there is no Supabase Auth
  * here, so a delete policy is not granted, and a stale logo file is harmless.
+ * Rows saved before the 'Logo' bucket keep working through the absolute URL
+ * they already store (the legacy 'university-logo' bucket stays readable).
  *
  * The blob must be a PNG - logos rely on transparency, which a JPEG re-encode
  * would flatten onto an opaque background.
@@ -3726,7 +4980,7 @@ export async function setEventAttendance(
 export async function uploadUniversityLogo(logo: Blob): Promise<string> {
   const filePath = `logo/${crypto.randomUUID()}.png`;
   return uploadToCourseBucket(
-    UNIVERSITY_LOGO_BUCKET,
+    CENTER_LOGO_BUCKET,
     filePath,
     logo,
     "image/png",
@@ -3739,6 +4993,14 @@ export async function uploadUniversityLogo(logo: Blob): Promise<string> {
 interface PlanningRow {
   id: string;
   teacher_id: string;
+  /**
+   * Optional hydrated teacher name. No migration ships it, but a database with
+   * a denormalized `teacher_name` / `instructor_name` / `professor_name`
+   * column must still surface it (`rows()` selects *).
+   */
+  teacher_name?: string | null;
+  instructor_name?: string | null;
+  professor_name?: string | null;
   date: string;
   course: string | null;
   topic: string | null;
@@ -3749,14 +5011,27 @@ interface PlanningRow {
   program_id?: string | null;
   training_id?: string | null;
   notes?: string | null;
+  branch_id?: string | null;
   /** PFE/STAGE/Soutenance jury panel; absent on every other session kind. */
   jury_teacher_ids?: string[] | null;
+  /** Daily lesson material attached by the teacher (Course & Materials). */
+  material_url?: string | null;
+  material_name?: string | null;
+  /** Microsoft Teams join link of an online session. */
+  meeting_url?: string | null;
+  /** Free-text exam kind typed in the entry form's "Other / Text" option. */
+  custom_session_type?: string | null;
 }
 
 function planningFromRow(row: PlanningRow): PlanningRecord {
   return {
     id: row.id,
     teacherId: row.teacher_id,
+    teacherName:
+      row.teacher_name?.trim() ||
+      row.instructor_name?.trim() ||
+      row.professor_name?.trim() ||
+      undefined,
     date: row.date,
     course: row.course ?? undefined,
     sessionType: isPlanningSessionType(row.session_type)
@@ -3767,17 +5042,113 @@ function planningFromRow(row: PlanningRow): PlanningRecord {
     roomName: row.room_name ?? undefined,
     programId: row.program_id ?? undefined,
     trainingId: row.training_id ?? undefined,
+    branchId: row.branch_id ?? undefined,
     content: row.topic ?? "",
     notes: row.notes ?? undefined,
     juryTeacherIds:
       row.jury_teacher_ids && row.jury_teacher_ids.length > 0
         ? row.jury_teacher_ids
         : undefined,
+    materialUrl: row.material_url ?? undefined,
+    materialName: row.material_name ?? undefined,
+    meetingUrl: row.meeting_url ?? undefined,
+    customSessionType: row.custom_session_type ?? undefined,
   };
 }
 
 export async function listPlanning(): Promise<PlanningRecord[]> {
   return (await rows<PlanningRow>("planning")).map(planningFromRow);
+}
+
+/**
+ * The teacher a class module is assigned to in `branch_materials`, used as the
+ * last resort for a planning row that has no teacher id. The branch is matched
+ * by FK, then by its mirrored training, then by the class label both portals
+ * display; the material must name the session's course. Only an answer every
+ * candidate agrees on is returned, so an ambiguous module never shows the
+ * wrong teacher.
+ */
+function materialTeacherForEntry(
+  entry: PlanningRecord,
+  branches: BranchRecord[],
+  materials: BranchMaterialRecord[],
+): string {
+  const course = entry.course?.trim() ?? "";
+  if (!course) return "";
+  const label = entry.className?.trim() ?? "";
+  const labelKey = normalizeCourseName(label);
+  const branch =
+    (entry.branchId
+      ? branches.find((candidate) => candidate.id === entry.branchId)
+      : undefined) ??
+    (entry.trainingId
+      ? branches.find(
+          (candidate) => candidate.trainingId === entry.trainingId,
+        )
+      : undefined) ??
+    (labelKey
+      ? branches.find(
+          (candidate) =>
+            classLabelsMatch(normalizeCourseName(candidate.name), labelKey) ||
+            subjectNamesMatch(candidate.name, label),
+        )
+      : undefined);
+  const candidates = (branch
+    ? materials.filter((material) => material.branchId === branch.id)
+    : materials
+  ).filter((material) => subjectNamesMatch(material.name, course));
+  const names = new Set(
+    candidates.map((material) => material.teacherName.trim()).filter(Boolean),
+  );
+  return names.size === 1 ? [...names][0] : "";
+}
+
+/**
+ * Display name of the teacher leading each planning row, keyed by planning row
+ * id. Rows that cannot be resolved are left out of the map, so callers render
+ * their own "Not assigned" label instead of a blank or a raw id.
+ *
+ * Legacy planning rows are not reliable in one direction only: some carry a
+ * hydrated name, most carry just `teacher_id`, and a few have neither because
+ * an older build wrote them without one. So the lookup degrades in that order —
+ * hydrated name, the `teachers` row behind `teacher_id`, then the teacher the
+ * class module is assigned to in `branch_materials`.
+ *
+ * The branches tables are optional schema: when they are missing the lookup
+ * simply stops after `teachers` and the row shows "Not assigned".
+ */
+export async function resolvePlanningTeacherNames(
+  entries: PlanningRecord[],
+): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  if (entries.length === 0) return names;
+
+  const teachers = await listTeachers().catch(() => [] as Teacher[]);
+  const teachersById = new Map(
+    teachers.map((teacher) => [teacher.id, teacher.fullName]),
+  );
+
+  const needsMaterials = entries.some((entry) => {
+    const hasName = Boolean(entry.teacherName?.trim());
+    return !hasName && !teachersById.get(entry.teacherId ?? "");
+  });
+  let branches: BranchRecord[] = [];
+  let materials: BranchMaterialRecord[] = [];
+  if (needsMaterials) {
+    [branches, materials] = await Promise.all([
+      listBranches().catch(() => [] as BranchRecord[]),
+      listBranchMaterials().catch(() => [] as BranchMaterialRecord[]),
+    ]);
+  }
+
+  for (const entry of entries) {
+    const name =
+      entry.teacherName?.trim() ||
+      teachersById.get(entry.teacherId ?? "") ||
+      materialTeacherForEntry(entry, branches, materials);
+    if (name) names.set(entry.id, name);
+  }
+  return names;
 }
 
 /**
@@ -3813,31 +5184,295 @@ function hasPlanningScopeColumns(): Promise<boolean> {
 }
 
 /**
- * The signed-in student's weekly schedule. Sessions are matched on the stable
- * class scope (`program_id` + `training_id`) so a renamed program or training
- * cannot hide them; databases without those columns fall back to the
- * "CODE · Training" label in `class_name`.
+ * Words that carry no class identity: connectors and articles. They may be
+ * dropped or reordered between two labels for the same class ("Réseaux &
+ * Sécurité" vs "Réseaux et sécurité").
  */
+const CLASS_LABEL_CONNECTORS = new Set([
+  "et",
+  "and",
+  "de",
+  "du",
+  "des",
+  "of",
+  "la",
+  "le",
+  "les",
+  "the",
+  "d",
+  "l",
+]);
+
+/**
+ * Significant words of an already-normalized class label. Single-character
+ * leftovers ("1", "a") carry no class information, so they are dropped: they
+ * only add noise when two labels are compared word by word.
+ */
+function classLabelTokens(label: string): string[] {
+  return label.split(" ").filter((token) => token.length > 1);
+}
+
+/**
+ * Word-for-word comparison for labels that contain the same class words in a
+ * different order or without their connectors, e.g.
+ * "BTS · Réseaux et sécurité informatique" vs "Réseaux & Sécurité Informatique".
+ *
+ * The extra words on one side may only be connectors, or that side's program
+ * tier (its first word — `classNameFor()` writes the program first). Two
+ * different tiers never match, and a different training that merely shares a
+ * few words is rejected, so a Commerce student never sees the Networking
+ * timetable just because both are "BTS".
+ */
+function classLabelsShareWords(rowLabel: string, wantedLabel: string): boolean {
+  const rowTokens = classLabelTokens(rowLabel);
+  const wantedTokens = classLabelTokens(wantedLabel);
+  if (rowTokens.length === 0 || wantedTokens.length === 0) return false;
+
+  const row = new Set(rowTokens);
+  const wanted = new Set(wantedTokens);
+  if (!rowTokens.some((token) => wanted.has(token))) return false;
+
+  const rowExtras = rowTokens.filter((token) => !wanted.has(token));
+  const wantedExtras = wantedTokens.filter((token) => !row.has(token));
+  // A dropped tier is fine, two different tiers are not (CAP vs BTS).
+  const rowDroppedTier = rowExtras.includes(rowTokens[0]);
+  const wantedDroppedTier = wantedExtras.includes(wantedTokens[0]);
+  if (rowDroppedTier && wantedDroppedTier) return false;
+
+  const onlyTierOrConnector = (extras: string[], tier: string) =>
+    extras.every(
+      (token) => token === tier || CLASS_LABEL_CONNECTORS.has(token),
+    );
+  return (
+    onlyTierOrConnector(rowExtras, rowTokens[0]) &&
+    onlyTierOrConnector(wantedExtras, wantedTokens[0])
+  );
+}
+
+/**
+ * Does a planning row's class label name the student's class?
+ *
+ * Both labels are already normalized by `normalizeCourseName()` (case, accents,
+ * apostrophes and every separator — " · ", "-", "&", "/" — collapse to single
+ * spaces), so the remaining differences are the ones a hand-typed or legacy
+ * label carries:
+ *
+ *   "BTS · Réseaux et sécurité informatique"  (student, from the DB joins)
+ *   "Réseaux & Sécurité Informatique"         (legacy teacher course text)
+ *   "BTS - Réseaux et sécurité informatique - G1"  (operator branch grid)
+ *
+ * Exact equality, containment in either direction, and word coverage all count
+ * as the same class. Sharing only the program tier ("BTS") is NOT a match once
+ * the student has a training, so a Commerce student never sees the Networking
+ * timetable.
+ */
+function classLabelsMatch(rowLabel: string, wantedLabel: string): boolean {
+  if (!rowLabel || !wantedLabel) return false;
+  if (rowLabel === wantedLabel) return true;
+
+  const [shorter, longer] =
+    rowLabel.length <= wantedLabel.length
+      ? [rowLabel, wantedLabel]
+      : [wantedLabel, rowLabel];
+  if (shorter.length >= 3 && longer.includes(shorter)) return true;
+
+  return classLabelsShareWords(rowLabel, wantedLabel);
+}
+
+/**
+ * The signed-in student's schedule. Rows are matched on the stable class scope
+ * (`planning.training_id`, else `program_id`) or on the normalized
+ * "CODE · Training" label in `planning.class_name`.
+ *
+ * There is no `class_id` column: a planning row is scoped by the training (and
+ * program) it was taught to plus the label both portals display. The whole
+ * table is fetched and filtered here instead of using an `.eq` on either
+ * column: a server-side FK filter hides teacher entries that were saved before
+ * the scope migration (NULL FKs, matching label), and a server-side label
+ * filter is byte-exact, so a stray space, case or separator difference hid the
+ * entry entirely. One malformed/legacy entry must never blank the student's
+ * week.
+ *
+ * Matching order matters: a class label match wins over a conflicting FK.
+ * IDs can be stale or unlinked (a session re-scoped in one grid keeps the old
+ * `training_id`), and the label is what the student's card shows — so an entry
+ * whose label names their class must never be dropped because of an old id.
+ */
+function planningBelongsToClass(
+  entry: PlanningRecord,
+  wantedLabel: string,
+  programId?: string,
+  trainingId?: string,
+): boolean {
+  // A stable training id (which implies its program) wins outright, even
+  // after the program/training was renamed.
+  if (trainingId && entry.trainingId === trainingId) return true;
+
+  // The class label is the fallback for rows saved before the scope columns
+  // existed, and the rescue path when the stored ids point elsewhere.
+  const rowLabel = normalizeCourseName(entry.className);
+  if (classLabelsMatch(rowLabel, wantedLabel)) return true;
+
+  // No label evidence: a conflicting scope is a different class.
+  if (programId && entry.programId && entry.programId !== programId) {
+    return false;
+  }
+  if (trainingId && entry.trainingId && entry.trainingId !== trainingId) {
+    return false;
+  }
+
+  // Partial scope only: a row scoped by program alone belongs to every class
+  // of that program, which is the best a pre-training row can offer.
+  return Boolean(
+    programId &&
+      entry.programId === programId &&
+      !trainingId &&
+      !entry.trainingId,
+  );
+}
+
 export async function listPlanningForClass(
   className: string,
   scope?: { programId?: string; trainingId?: string },
 ): Promise<PlanningRecord[]> {
-  const supportsScope = await hasPlanningScopeColumns();
-  if (supportsScope && scope?.programId && scope.trainingId) {
-    return (
-      await rows<PlanningRow>("planning", {
-        eq: { program_id: scope.programId, training_id: scope.trainingId },
-        order: { column: "date", ascending: true },
-      })
-    ).map(planningFromRow);
-  }
-  if (!className) return [];
-  return (
+  const all = (
     await rows<PlanningRow>("planning", {
-      eq: { class_name: className },
       order: { column: "date", ascending: true },
     })
   ).map(planningFromRow);
+  const wantedLabel = normalizeCourseName(className);
+
+  return all.filter((entry) =>
+    planningBelongsToClass(
+      entry,
+      wantedLabel,
+      scope?.programId,
+      scope?.trainingId,
+    ),
+  );
+}
+
+export interface StudentCourseSubjects {
+  /**
+   * Subjects used to include course rows in the student's list: the class's own
+   * course sessions plus shared modules scheduled for several classes of the
+   * program.
+   */
+  planned: string[];
+  /**
+   * Every subject offered as a filter option: `planned` first, then the rest of
+   * the program's course-type subjects. The dropdown must stay populated from
+   * the curriculum even when no course/material has been uploaded for the
+   * class yet.
+   */
+  options: string[];
+}
+
+/**
+ * Course subjects (matières) for the student's Cours page, resolved from the
+ * same `planning` rows the Planification page uses.
+ *
+ * `planned` is what the class actually follows: every course-type session
+ * logged for the student's class, a subject scheduled for **at least two
+ * classes of the same program**, or a program-wide subject with no class label
+ * at all. Those are the shared/transverse modules (Arabe, Anglais, Droit, ...)
+ * a teacher may have logged under only one specialization. The two-class rule
+ * keeps another specialization's unique module out of the course list.
+ *
+ * `options` additionally lists every course subject in the program, so the
+ * subject dropdown is populated even when this class has no course rows yet.
+ */
+export async function listScheduledCourseSubjects(
+  className: string,
+  scope: { program?: string; programId?: string; trainingId?: string },
+): Promise<StudentCourseSubjects> {
+  const all = (
+    await rows<PlanningRow>("planning", {
+      order: { column: "date", ascending: true },
+    })
+  ).map(planningFromRow);
+  const wantedLabel = normalizeCourseName(className);
+  const programCode = normalizeCourseName(scope.program);
+
+  const subjectOf = (entry: PlanningRecord): string =>
+    planningCategoryFor(entry.sessionType) === "course"
+      ? (entry.course ?? "").trim()
+      : "";
+
+  // A row belongs to the program through its program FK, or — for legacy rows
+  // without one — through the program code `classNameFor()` writes first.
+  const belongsToProgram = (entry: PlanningRecord): boolean => {
+    if (entry.programId) {
+      return !scope.programId || entry.programId === scope.programId;
+    }
+    if (!programCode) return false;
+    return normalizeCourseName(entry.className).split(" ").includes(programCode);
+  };
+
+  // A stable class key: the label without its program tier, so "BTS ·
+  // Commerce" and "Commerce" count as one class. Labels are preferred over
+  // the training FK because legacy rows carry a label but no id; mixing both
+  // would count one class twice and turn its own module into a "shared" one.
+  // A row with no class evidence but a program scope is program-wide (it is
+  // taught to every class of the tier), not a class of its own.
+  const PROGRAM_WIDE = "program";
+  const classKeyOf = (entry: PlanningRecord): string => {
+    const tokens = normalizeCourseName(entry.className).split(" ");
+    if (programCode && tokens[0] === programCode) tokens.shift();
+    const label = tokens.join(" ");
+    if (label) return `label:${label}`;
+    if (entry.trainingId) return `id:${entry.trainingId}`;
+    return PROGRAM_WIDE;
+  };
+
+  // Normalized subject -> original label, so the dropdown shows the spelling
+  // the planification actually uses.
+  const own = new Map<string, string>();
+  const program = new Map<
+    string,
+    { label: string; classes: Set<string>; programWide: boolean }
+  >();
+
+  for (const entry of all) {
+    const name = subjectOf(entry);
+    const key = normalizeCourseName(name);
+    if (!key) continue;
+    const isOwn = planningBelongsToClass(
+      entry,
+      wantedLabel,
+      scope.programId,
+      scope.trainingId,
+    );
+    const isProgram = belongsToProgram(entry);
+    if (isOwn && !own.has(key)) own.set(key, name);
+    if (!isProgram) continue;
+    const group = program.get(key) ?? {
+      label: name,
+      classes: new Set<string>(),
+      programWide: false,
+    };
+    const classKey = classKeyOf(entry);
+    group.classes.add(classKey);
+    if (classKey === PROGRAM_WIDE) group.programWide = true;
+    program.set(key, group);
+  }
+
+  // Planned: own subjects plus modules shared by two or more classes, or
+  // taught to the whole program (no class scope at all).
+  const planned = new Map(own);
+  for (const [key, group] of program) {
+    if ((group.programWide || group.classes.size >= 2) && !planned.has(key)) {
+      planned.set(key, group.label);
+    }
+  }
+
+  // Options: the planned ones, then every other course subject in the program.
+  const options = new Map(planned);
+  for (const [key, group] of program) {
+    if (!options.has(key)) options.set(key, group.label);
+  }
+
+  return { planned: [...planned.values()], options: [...options.values()] };
 }
 
 const PLANNING_SESSION_TYPE_MISSING =
@@ -3919,6 +5554,71 @@ function hasPlanningJuryTeacherIdsColumn(): Promise<boolean> {
   return planningJuryColumnPromise;
 }
 
+// `material_url`/`material_name` hold the optional daily lesson material of a
+// Course & Materials entry. Same rule as notes: a database without the
+// migration keeps saving sessions, but a save that attaches a material fails
+// with the migration hint instead of silently dropping it.
+const PLANNING_MATERIAL_MISSING =
+  "Planning course materials are not set up yet. Run supabase/planning-material-migration.sql in the Supabase SQL Editor, reload the page, then try again.";
+
+let planningMaterialColumnsPromise: Promise<boolean> | null = null;
+let planningBranchIdColumnPromise: Promise<boolean> | null = null;
+
+function hasPlanningBranchIdColumn(): Promise<boolean> {
+  if (!planningBranchIdColumnPromise) {
+    planningBranchIdColumnPromise = hasColumn("planning", "branch_id");
+  }
+  return planningBranchIdColumnPromise;
+}
+
+function hasPlanningMaterialColumns(): Promise<boolean> {
+  if (!planningMaterialColumnsPromise) {
+    planningMaterialColumnsPromise = (async () => {
+      const [url, name] = await Promise.all([
+        hasColumn("planning", "material_url"),
+        hasColumn("planning", "material_name"),
+      ]);
+      return url && name;
+    })();
+  }
+  return planningMaterialColumnsPromise;
+}
+
+// `meeting_url` is the Microsoft Teams join link of an online session. Same
+// rule as the material: a database without the migration keeps saving ordinary
+// sessions, but a save that carries a link fails with the hint instead of
+// silently dropping it.
+const PLANNING_MEETING_URL_MISSING =
+  "Planning Teams links are not set up yet. Run supabase/planning-meeting-url-migration.sql in the Supabase SQL Editor, reload the page, then try again.";
+
+let planningMeetingUrlColumnPromise: Promise<boolean> | null = null;
+
+function hasPlanningMeetingUrlColumn(): Promise<boolean> {
+  if (!planningMeetingUrlColumnPromise) {
+    planningMeetingUrlColumnPromise = hasColumn("planning", "meeting_url");
+  }
+  return planningMeetingUrlColumnPromise;
+}
+
+// `custom_session_type` holds the exam kind a teacher typed instead of picking
+// one of the fixed session types. Same rule as the other optional columns: a
+// database without the migration keeps saving exams, but a save that carries a
+// custom type fails with the hint instead of silently dropping it.
+const PLANNING_CUSTOM_SESSION_TYPE_MISSING =
+  "Custom exam types are not set up yet. Run supabase/planning-custom-session-type-migration.sql in the Supabase SQL Editor, reload the page, then try again.";
+
+let planningCustomSessionTypeColumnPromise: Promise<boolean> | null = null;
+
+function hasPlanningCustomSessionTypeColumn(): Promise<boolean> {
+  if (!planningCustomSessionTypeColumnPromise) {
+    planningCustomSessionTypeColumnPromise = hasColumn(
+      "planning",
+      "custom_session_type",
+    );
+  }
+  return planningCustomSessionTypeColumnPromise;
+}
+
 export async function insertPlanning(record: PlanningRecord): Promise<void> {
   if (!(await hasPlanningSessionTypeColumn())) {
     throw new Error(PLANNING_SESSION_TYPE_MISSING);
@@ -3931,6 +5631,7 @@ export async function insertPlanning(record: PlanningRecord): Promise<void> {
     throw new Error(PLANNING_CLASS_TIME_MISSING);
   }
   const supportsScope = await hasPlanningScopeColumns();
+  const supportsBranch = await hasPlanningBranchIdColumn();
   const supportsRoom = await hasPlanningRoomColumn();
   if (!supportsRoom && record.roomName !== undefined) {
     throw new Error(PLANNING_ROOM_MISSING);
@@ -3942,6 +5643,22 @@ export async function insertPlanning(record: PlanningRecord): Promise<void> {
   const supportsJury = await hasPlanningJuryTeacherIdsColumn();
   if (!supportsJury && (record.juryTeacherIds?.length ?? 0) > 0) {
     throw new Error(PLANNING_JURY_MISSING);
+  }
+  // A carried material needs the columns; an empty value only clears an
+  // existing one, so it is dropped silently on a database without them.
+  const supportsMaterial = await hasPlanningMaterialColumns();
+  if (!supportsMaterial && record.materialUrl) {
+    throw new Error(PLANNING_MATERIAL_MISSING);
+  }
+  // An empty value is only a no-op on insert, so it is dropped silently on a
+  // database without the column; a carried link must not be lost.
+  const supportsMeetingUrl = await hasPlanningMeetingUrlColumn();
+  if (!supportsMeetingUrl && record.meetingUrl) {
+    throw new Error(PLANNING_MEETING_URL_MISSING);
+  }
+  const supportsCustomType = await hasPlanningCustomSessionTypeColumn();
+  if (!supportsCustomType && record.customSessionType) {
+    throw new Error(PLANNING_CUSTOM_SESSION_TYPE_MISSING);
   }
 
   const { error } = await withTimeout(
@@ -3968,10 +5685,23 @@ export async function insertPlanning(record: PlanningRecord): Promise<void> {
             training_id: record.trainingId ?? null,
           }
         : {}),
+      ...(supportsBranch && record.branchId ? { branch_id: record.branchId } : {}),
       ...(supportsRoom ? { room_name: record.roomName ?? null } : {}),
       ...(supportsNotes ? { notes: record.notes ?? null } : {}),
       ...(supportsJury
         ? { jury_teacher_ids: record.juryTeacherIds ?? null }
+        : {}),
+      ...(supportsMaterial && record.materialUrl !== undefined
+        ? {
+            material_url: record.materialUrl || null,
+            material_name: record.materialName || null,
+          }
+        : {}),
+      ...(supportsMeetingUrl
+        ? { meeting_url: record.meetingUrl || null }
+        : {}),
+      ...(supportsCustomType
+        ? { custom_session_type: record.customSessionType || null }
         : {}),
     }),
   );
@@ -3989,9 +5719,14 @@ export async function updatePlanning(
     | "roomName"
     | "programId"
     | "trainingId"
+    | "branchId"
     | "content"
     | "notes"
     | "juryTeacherIds"
+    | "materialUrl"
+    | "materialName"
+    | "meetingUrl"
+    | "customSessionType"
   > & {
     /** Operator editor only: reassign the session to another teacher. */
     teacherId?: string;
@@ -4010,6 +5745,7 @@ export async function updatePlanning(
     throw new Error(PLANNING_CLASS_TIME_MISSING);
   }
   const supportsScope = await hasPlanningScopeColumns();
+  const supportsBranch = await hasPlanningBranchIdColumn();
   const supportsRoom = await hasPlanningRoomColumn();
   if (!supportsRoom && values.roomName !== undefined) {
     throw new Error(PLANNING_ROOM_MISSING);
@@ -4021,6 +5757,18 @@ export async function updatePlanning(
   const supportsJury = await hasPlanningJuryTeacherIdsColumn();
   if (!supportsJury && values.juryTeacherIds !== undefined) {
     throw new Error(PLANNING_JURY_MISSING);
+  }
+  const supportsMaterial = await hasPlanningMaterialColumns();
+  if (!supportsMaterial && values.materialUrl) {
+    throw new Error(PLANNING_MATERIAL_MISSING);
+  }
+  const supportsMeetingUrl = await hasPlanningMeetingUrlColumn();
+  if (!supportsMeetingUrl && values.meetingUrl) {
+    throw new Error(PLANNING_MEETING_URL_MISSING);
+  }
+  const supportsCustomType = await hasPlanningCustomSessionTypeColumn();
+  if (!supportsCustomType && values.customSessionType) {
+    throw new Error(PLANNING_CUSTOM_SESSION_TYPE_MISSING);
   }
 
   const { error } = await withTimeout(
@@ -4044,6 +5792,9 @@ export async function updatePlanning(
               training_id: values.trainingId ?? null,
             }
           : {}),
+        ...(supportsBranch
+          ? { branch_id: values.branchId ?? null }
+          : {}),
         ...(supportsRoom ? { room_name: values.roomName ?? null } : {}),
         // Only written when the caller actually touches the note, so the inline
         // room dropdown (which echoes the other fields) cannot wipe it.
@@ -4054,6 +5805,25 @@ export async function updatePlanning(
         // shared session form (which has no jury field) cannot clear a panel.
         ...(supportsJury && values.juryTeacherIds !== undefined
           ? { jury_teacher_ids: values.juryTeacherIds }
+          : {}),
+        // Only written when the caller touches the material, so an edit from a
+        // form without the attachment field cannot clear it.
+        ...(supportsMaterial && values.materialUrl !== undefined
+          ? {
+              material_url: values.materialUrl || null,
+              material_name: values.materialName || null,
+            }
+          : {}),
+        // Always written when the caller sends it, so switching a session back
+        // to In-class really clears the link (empty → null). Callers that do
+        // not touch the field (exam/PFE dialogs) leave a stored link alone.
+        ...(supportsMeetingUrl && values.meetingUrl !== undefined
+          ? { meeting_url: values.meetingUrl || null }
+          : {}),
+        // Always written by the entry form, so picking a fixed exam kind again
+        // clears the custom text instead of leaving it on the row.
+        ...(supportsCustomType && values.customSessionType !== undefined
+          ? { custom_session_type: values.customSessionType || null }
           : {}),
         // Only written when the caller moves the session, so a normal edit
         // never shifts its day.
@@ -4180,18 +5950,24 @@ export interface AppSettings {
   logoUrl?: string;
   language?: string;
   darkMode?: boolean;
-  /**
-   * ISO timestamp of when the current license term started; the expiry shown in
-   * Settings > License is derived from it. Absent on a fresh install, which
-   * reads as "activated today" (see src/lib/license.ts).
-   */
-  licenseActivatedAt?: string;
-  /**
-   * The token currently activated on this deployment, shown in Settings >
-   * License. Absent until a renewal succeeds, where the default pool entry is
-   * displayed instead.
-   */
-  licenseToken?: string;
+  /** Academic year label, e.g. "2026-2027". */
+  academicYear?: string;
+  /** IANA zone, e.g. "Africa/Tunis". */
+  timezone?: string;
+  /** ISO 4217 currency code, e.g. "TND". */
+  currency?: string;
+  /** Idle timeout in minutes; 0 disables it. */
+  sessionTimeoutMinutes?: number;
+  /** The license key currently activated on this deployment. */
+  licenseKey?: string;
+  /** Plan label, e.g. "Standard". */
+  licensePlan?: string;
+  /** "active" | "expired" | "inactive", as stored on the row. */
+  licenseStatus?: string;
+  /** ISO timestamp the license expires at. */
+  licenseExpiresAt?: string;
+  /** ISO timestamp of the last full-database export. */
+  lastBackupAt?: string;
 }
 
 type SettingsStore = Record<string, unknown>;
@@ -4199,11 +5975,12 @@ type SettingsStore = Record<string, unknown>;
 const SETTINGS_LOCAL_KEY = "ssm-settings";
 
 /**
- * Settings are key/value rows in the `settings` table. When that table is
- * missing (or any read/write fails) the app degrades to a localStorage cache
- * instead of erroring, so the Settings page always renders. The cache is
- * written on every save, so dark mode can also be applied synchronously at
- * bootstrap (src/main.tsx) before Supabase responds.
+ * Settings live in the single-row `center_settings` table (id = 1). This cache
+ * mirrors the legacy key shape so it can be read synchronously at bootstrap
+ * (src/main.tsx) before Supabase responds, and so `theme.ts` / `i18n.ts` can
+ * keep reading `dark_mode` / `language` from it. On a database that has not run
+ * supabase/center-settings-migration.sql yet, reads fall back to the legacy
+ * key/value `settings` rows (also cached here).
  */
 function readLocalSettingsStore(): SettingsStore {
   try {
@@ -4240,15 +6017,135 @@ function settingsFromStore(store: SettingsStore): AppSettings {
     language:
       typeof store.language === "string" ? (store.language as string) : undefined,
     darkMode: typeof store.dark_mode === "boolean" ? store.dark_mode : undefined,
-    licenseActivatedAt:
-      typeof store.license_activated_at === "string"
-        ? (store.license_activated_at as string)
+    academicYear: textOrUndefined(store.academic_year),
+    timezone: textOrUndefined(store.timezone),
+    currency: textOrUndefined(store.currency),
+    sessionTimeoutMinutes:
+      typeof store.session_timeout_minutes === "number"
+        ? store.session_timeout_minutes
         : undefined,
-    licenseToken:
-      typeof store.license_token === "string"
-        ? (store.license_token as string)
-        : undefined,
+    licenseKey: textOrUndefined(store.license_key),
+    licensePlan: textOrUndefined(store.license_plan),
+    licenseStatus: textOrUndefined(store.license_status),
+    licenseExpiresAt: textOrUndefined(store.license_expires_at),
+    lastBackupAt: textOrUndefined(store.last_backup_at),
   };
+}
+
+/** Non-blank string or undefined, so blank columns read as "not set". */
+function textOrUndefined(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+/**
+ * The single `center_settings` row as PostgREST returns it. Every business
+ * column is nullable, so a fresh row still maps cleanly onto AppSettings.
+ */
+interface CenterSettingsRow {
+  id: number;
+  system_name: string | null;
+  university_name: string | null;
+  logo_url: string | null;
+  language: string | null;
+  dark_mode: boolean | null;
+  academic_year: string | null;
+  timezone: string | null;
+  currency: string | null;
+  session_timeout_minutes: number | null;
+  license_key: string | null;
+  license_plan: string | null;
+  license_status: string | null;
+  license_expires_at: string | null;
+  last_backup_at: string | null;
+  updated_at?: string;
+}
+
+/** The row id every read and write targets; the table CHECK pins it to 1. */
+const CENTER_SETTINGS_ID = 1;
+const CENTER_SETTINGS_MIGRATION = "supabase/center-settings-migration.sql";
+
+function settingsFromCenterRow(row: Partial<CenterSettingsRow>): AppSettings {
+  return {
+    systemName: textOrUndefined(row.system_name),
+    universityName: textOrUndefined(row.university_name),
+    logoUrl: textOrUndefined(row.logo_url),
+    language: textOrUndefined(row.language),
+    darkMode: typeof row.dark_mode === "boolean" ? row.dark_mode : undefined,
+    academicYear: textOrUndefined(row.academic_year),
+    timezone: textOrUndefined(row.timezone),
+    currency: textOrUndefined(row.currency),
+    sessionTimeoutMinutes:
+      typeof row.session_timeout_minutes === "number"
+        ? row.session_timeout_minutes
+        : undefined,
+    licenseKey: textOrUndefined(row.license_key),
+    licensePlan: textOrUndefined(row.license_plan),
+    licenseStatus: textOrUndefined(row.license_status),
+    licenseExpiresAt: textOrUndefined(row.license_expires_at),
+    lastBackupAt: textOrUndefined(row.last_backup_at),
+  };
+}
+
+/** AppSettings -> the localStorage cache shape (legacy snake_case keys). */
+function settingsToStore(settings: AppSettings): SettingsStore {
+  return {
+    system_name: settings.systemName ?? null,
+    university_name: settings.universityName ?? null,
+    logo_url: settings.logoUrl ?? null,
+    language: settings.language ?? null,
+    dark_mode: settings.darkMode ?? null,
+    academic_year: settings.academicYear ?? null,
+    timezone: settings.timezone ?? null,
+    currency: settings.currency ?? null,
+    session_timeout_minutes: settings.sessionTimeoutMinutes ?? null,
+    license_key: settings.licenseKey ?? null,
+    license_plan: settings.licensePlan ?? null,
+    license_status: settings.licenseStatus ?? null,
+    license_expires_at: settings.licenseExpiresAt ?? null,
+    last_backup_at: settings.lastBackupAt ?? null,
+  };
+}
+
+/** AppSettings -> the writable `center_settings` row (id = 1). */
+function centerRowFromSettings(settings: AppSettings): Record<string, unknown> {
+  return {
+    id: CENTER_SETTINGS_ID,
+    system_name: settings.systemName?.trim() || null,
+    university_name: settings.universityName?.trim() || null,
+    logo_url: settings.logoUrl ?? null,
+    language: settings.language === "fr" ? "fr" : "en",
+    dark_mode: settings.darkMode === true,
+    academic_year: settings.academicYear?.trim() || null,
+    timezone: settings.timezone?.trim() || null,
+    currency: settings.currency?.trim() || null,
+    session_timeout_minutes:
+      typeof settings.sessionTimeoutMinutes === "number" &&
+      Number.isFinite(settings.sessionTimeoutMinutes)
+        ? Math.max(0, Math.round(settings.sessionTimeoutMinutes))
+        : null,
+    license_key: settings.licenseKey?.trim() || null,
+    license_plan: settings.licensePlan?.trim() || null,
+    license_status: settings.licenseStatus?.trim() || null,
+    license_expires_at: settings.licenseExpiresAt ?? null,
+    last_backup_at: settings.lastBackupAt ?? null,
+  };
+}
+
+/**
+ * `center_settings` is optional schema: PostgREST answers a missing table (or a
+ * dropped column) with a schema-cache error, which is turned into an actionable
+ * "run the migration" message. Postgres validation errors pass through as-is.
+ */
+function centerSettingsError(error: {
+  message: string;
+  code?: string;
+}): Error {
+  const missing = /does not exist|schema cache|PGRST20[45]|42P01|42703/i.test(
+    `${error.code ?? ""} ${error.message}`,
+  );
+  return new Error(
+    missing ? `${error.message} Run ${CENTER_SETTINGS_MIGRATION}.` : error.message,
+  );
 }
 
 /** Synchronous localStorage-only lookup; used at bootstrap by main.tsx. */
@@ -4258,7 +6155,7 @@ export function getCachedSettings(): AppSettings {
 
 /** Applies (or clears) the app-wide `.dark` class on <html>. */
 export function applyDarkMode(enabled: boolean): void {
-  document.documentElement.classList.toggle("dark", enabled);
+  setTheme(enabled ? "dark" : "light");
 }
 
 /** Session key → value snapshot for the current settings (DB with local fallback). */
@@ -4272,47 +6169,118 @@ async function loadSettingsStore(): Promise<SettingsStore> {
   return store;
 }
 
-/** Reads settings, falling back to the localStorage cache when the table is missing. */
+/**
+ * Reads the app-wide settings row (id = 1). The row is the single source of
+ * truth for branding, language, theme, deployment parameters and the license;
+ * `src/main.tsx` calls this before the first render so the login card already
+ * shows the saved name and logo. Databases without the table degrade to the
+ * legacy key/value rows, then to the localStorage cache.
+ */
 export async function getSettings(): Promise<AppSettings> {
+  const { data, error } = await withTimeout(
+    supabase
+      .from("center_settings")
+      .select("*")
+      .eq("id", CENTER_SETTINGS_ID)
+      .maybeSingle(),
+  );
+  if (!error && data) {
+    const settings = settingsFromCenterRow(data as CenterSettingsRow);
+    // Mirror into the boot cache so the next paint is instant and offline-safe.
+    writeLocalSettingsStore(settingsToStore(settings));
+    return settings;
+  }
+  // Row 1 is missing but the table exists: the cache is the best answer left.
+  if (!error) return getCachedSettings();
   return settingsFromStore(await loadSettingsStore());
 }
 
-/** Persists settings; the localStorage cache is always kept, DB failures fall back to it. */
+/**
+ * Persists every setting as one `upsert` on `center_settings` row id = 1 and
+ * stamps `updated_at`. The localStorage cache is written first so branding and
+ * dark mode survive a reload even when the DB write is rejected (the caller then
+ * gets an actionable error naming the migration file).
+ */
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  const store: SettingsStore = {
-    system_name: settings.systemName ?? null,
-    university_name: settings.universityName ?? null,
-    logo_url: settings.logoUrl ?? null,
-    language: settings.language ?? null,
-    dark_mode: settings.darkMode ?? null,
-    license_activated_at: settings.licenseActivatedAt ?? null,
-    license_token: settings.licenseToken ?? null,
-  };
-  writeLocalSettingsStore(store);
-  const now = new Date().toISOString();
-  const rows = [
-    { key: "system_name", value: store.system_name, updated_at: now },
-    { key: "university_name", value: store.university_name, updated_at: now },
-    { key: "logo_url", value: store.logo_url, updated_at: now },
-    { key: "language", value: store.language, updated_at: now },
-    { key: "dark_mode", value: store.dark_mode, updated_at: now },
-    {
-      key: "license_activated_at",
-      value: store.license_activated_at,
-      updated_at: now,
-    },
-    { key: "license_token", value: store.license_token, updated_at: now },
-  ];
+  writeLocalSettingsStore(settingsToStore(settings));
+  const { error } = await withTimeout(
+    supabase.from("center_settings").upsert(
+      {
+        ...centerRowFromSettings(settings),
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "id" },
+    ),
+  );
+  if (error) throw centerSettingsError(error);
+}
+
+/** The four license columns written when a key is activated. */
+export interface LicenseActivation {
+  licenseKey: string;
+  /** Plan label: "1 Month" | "3 Months" | "1 Year". */
+  licensePlan: string;
+  /** Always "Active" for a freshly activated key. */
+  licenseStatus: string;
+  /** ISO timestamp computed from the key's prefix. */
+  licenseExpiresAt: string;
+}
+
+/**
+ * Writes only the license columns on `center_settings` row id = 1, so the lock
+ * screen can activate a key before the rest of the app (and the rest of the
+ * settings form) has loaded without overwriting branding or preferences.
+ *
+ * An upsert is used because a database seeded without row 1 would otherwise
+ * update zero rows and silently do nothing. The localStorage cache is only
+ * mirrored after the write succeeds, so a rejected key never looks active on
+ * the next boot.
+ */
+export async function saveLicenseActivation(
+  activation: LicenseActivation,
+): Promise<void> {
+  const { error } = await withTimeout(
+    supabase.from("center_settings").upsert(
+      {
+        id: CENTER_SETTINGS_ID,
+        license_key: activation.licenseKey,
+        license_plan: activation.licensePlan,
+        license_status: activation.licenseStatus,
+        license_expires_at: activation.licenseExpiresAt,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "id" },
+    ),
+  );
+  if (error) throw centerSettingsError(error);
+  writeLocalSettingsStore({
+    ...readLocalSettingsStore(),
+    license_key: activation.licenseKey,
+    license_plan: activation.licensePlan,
+    license_status: activation.licenseStatus,
+    license_expires_at: activation.licenseExpiresAt,
+  });
+}
+
+/**
+ * Stamps `last_backup_at` after a Backup & Export download. Best effort: a
+ * failed stamp must never block the file the operator asked for, so the error is
+ * swallowed and only the localStorage cache is updated.
+ */
+export async function markCenterBackupDone(
+  at: string = new Date().toISOString(),
+): Promise<void> {
+  writeLocalSettingsStore({ ...readLocalSettingsStore(), last_backup_at: at });
   try {
     const { error } = await withTimeout(
       supabase
-        .from("settings")
-        .upsert(rows as Record<string, unknown>[], { onConflict: "key" }),
+        .from("center_settings")
+        .update({ last_backup_at: at, updated_at: at })
+        .eq("id", CENTER_SETTINGS_ID),
     );
-    if (error) throw new Error(error.message);
+    if (error) return;
   } catch {
-    // Table missing — the localStorage cache already holds the values, so
-    // the Settings page still works without a database round trip.
+    // Optional schema / offline: the download itself already succeeded.
   }
 }
 
@@ -4986,17 +6954,54 @@ export async function deleteProfilePicture(publicUrl?: string): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
+let teacherAvatarColumnPromise: Promise<boolean> | null = null;
+
+/** Probed once: `teachers.avatar_url` is newer than most live databases. */
+function hasTeacherAvatarColumn(): Promise<boolean> {
+  if (!teacherAvatarColumnPromise) {
+    teacherAvatarColumnPromise = hasColumn("teachers", "avatar_url");
+  }
+  return teacherAvatarColumnPromise;
+}
+
+/**
+ * Mirrors a teacher's photo URL onto `teachers.avatar_url`. The source of truth
+ * stays `user_profiles.avatar_url` (that is what the portal headers render);
+ * this copy exists so anything that only read the teachers row still sees the
+ * photo. Databases that have not run supabase/teacher-avatar-migration.sql skip
+ * the write silently (returns false) instead of failing the upload.
+ */
+export async function updateTeacherAvatar(
+  teacherId: string,
+  avatarUrl: string | null,
+): Promise<boolean> {
+  if (!(await hasTeacherAvatarColumn())) return false;
+  const { error } = await withTimeout(
+    supabase.from("teachers").update({ avatar_url: avatarUrl }).eq("id", teacherId),
+  );
+  if (error) throw new Error(error.message);
+  return true;
+}
+
 // ------------------------------------------------------------------ backup
 
 export type BackupTableName =
   | "students"
   | "teachers"
+  | "operators"
   | "payments"
+  | "payment_history"
   | "exams"
   | "publications"
   | "attendance"
-  | "settings"
-  | "planning";
+  | "absence_billets"
+  | "planning"
+  | "branches"
+  | "branch_materials"
+  | "events"
+  | "center_settings"
+  /** Legacy key/value settings table; kept so old dumps still restore. */
+  | "settings";
 
 /**
  * Raw rows for the admin Backup & Export page. Deliberately unfiltered: a
@@ -5006,7 +7011,12 @@ export type BackupTableName =
 export async function listBackupRows(
   table: BackupTableName,
 ): Promise<Record<string, unknown>[]> {
-  const { data, error } = await withTimeout(supabase.from(table).select("*"));
+  // center_settings is a single pinned row: back it up as exactly that row.
+  const query =
+    table === "center_settings"
+      ? supabase.from(table).select("*").eq("id", CENTER_SETTINGS_ID)
+      : supabase.from(table).select("*");
+  const { data, error } = await withTimeout(query);
   if (error) throw new Error(error.message);
   return (data ?? []) as Record<string, unknown>[];
 }
@@ -5015,9 +7025,15 @@ export async function listBackupRows(
 export async function countBackupRows(
   table: BackupTableName,
 ): Promise<number> {
-  const { count, error } = await withTimeout(
-    supabase.from(table).select("*", { count: "exact", head: true }),
-  );
+  // Settings / Config counts row 1 of center_settings, never the whole table.
+  const query =
+    table === "center_settings"
+      ? supabase
+          .from(table)
+          .select("*", { count: "exact", head: true })
+          .eq("id", CENTER_SETTINGS_ID)
+      : supabase.from(table).select("*", { count: "exact", head: true });
+  const { count, error } = await withTimeout(query);
   if (error) throw new Error(error.message);
   return count ?? 0;
 }
@@ -5062,30 +7078,21 @@ export async function upsertBackupRows(
 }
 
 /**
- * Login-account rows for the Backup & Export "User Management" source. User
- * management has no table of its own — it is the login slice of the people
- * tables — so the backup combines both under one source. Columns are selected
- * explicitly (never `select *`) so schema drift cannot break the query, and
- * rows are unfiltered to keep trash-deleted accounts in backups.
+ * "Full Replace" restore: empties the table, then writes the backup rows.
+ * The delete uses `id is not null`, which PostgREST accepts on every table in
+ * the backup (uuid and integer primary keys alike) and which Supabase's
+ * "DELETE needs a filter" guard accepts. Callers download a safety backup
+ * first, so this never runs without a way back.
  */
-export async function listUserManagementBackupRows(): Promise<{
-  students: Record<string, unknown>[];
-  teachers: Record<string, unknown>[];
-}> {
-  const [std, tch] = await Promise.all([
-    withTimeout(
-      supabase.from("students").select("id, full_name, password, blocked"),
-    ),
-    withTimeout(
-      supabase
-        .from("teachers")
-        .select("id, full_name, password, blocked, specialty"),
-    ),
-  ]);
-  if (std.error) throw new Error(std.error.message);
-  if (tch.error) throw new Error(tch.error.message);
-  return {
-    students: (std.data ?? []) as Record<string, unknown>[],
-    teachers: (tch.data ?? []) as Record<string, unknown>[],
-  };
+export async function replaceBackupTable(
+  table: BackupTableName,
+  rows: Record<string, unknown>[],
+  onProgress?: (done: number, total: number) => void,
+): Promise<{ restored: number; failed: number }> {
+  const { error } = await withTimeout(
+    supabase.from(table).delete().not("id", "is", null),
+  );
+  if (error) throw new Error(error.message);
+  return upsertBackupRows(table, rows, onProgress);
 }
+
