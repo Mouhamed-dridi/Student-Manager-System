@@ -285,11 +285,21 @@ function LayoutShell() {
 
 export default function Layout() {
   const { t } = useI18n();
+  const resolveSection = (key: string) => {
+    for (const item of menuItems) {
+      if (item.key === key) return { key, label: t(item.label) };
+      const child = item.children?.find((entry) => entry.key === key);
+      if (child) return { key, label: t(child.label) };
+    }
+    return null;
+  };
   // The dashboard is the floor of the back stack, so the arrow stays hidden
   // until the operator navigates away from it.
   return (
     <ViewHistoryProvider
       root={{ key: "dashboard", label: t("Dashboard") }}
+      storageKey="ssm-active-section:operator"
+      resolveSection={resolveSection}
     >
       <LayoutShell />
     </ViewHistoryProvider>

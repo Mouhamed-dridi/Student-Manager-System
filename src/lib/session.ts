@@ -45,8 +45,23 @@ export function setCurrentTeacherId(id: string) {
 
 // ----- bulk helpers --------------------------------------------------
 
+// Section memory is kept in sessionStorage per role (ViewHistoryProvider).
+// Logging out clears it so another account never inherits the last section.
+const SECTION_STORAGE_KEYS = [
+  "ssm-active-section:operator",
+  "ssm-active-section:teacher",
+  "ssm-active-section:student",
+];
+
 export function clearSession() {
   removeCookie("role");
   removeCookie("currentStudentId");
   removeCookie("currentTeacherId");
+  for (const key of SECTION_STORAGE_KEYS) {
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {
+      // Storage can be unavailable in private mode; nothing to clear then.
+    }
+  }
 }

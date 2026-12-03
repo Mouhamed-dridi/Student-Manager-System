@@ -1,9 +1,11 @@
-import { useEffect } from "react";
+import { Suspense, useEffect } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import LoginPage from "@/pages/LoginPage";
 import DashboardPage from "@/pages/DashboardPage";
 import StudentLayout from "@/pages/student-portal/StudentLayout";
 import TeacherLayout from "@/pages/teacher-portal/TeacherLayout";
+import DocumentMeta from "@/components/DocumentMeta";
+import { DataLoading } from "@/components/DataState";
 import { LicenseLockScreen } from "@/components/LicenseLockScreen";
 import {
   refreshLicense,
@@ -11,6 +13,7 @@ import {
   watchLicenseChanges,
 } from "@/lib/licenseStore";
 import { getRole } from "@/lib/session";
+import { useI18n } from "@/lib/i18n";
 
 function homeFor(role: string | null) {
   if (role === "student") return "/student";
@@ -90,59 +93,71 @@ function LicenseGate({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
+  const { t } = useI18n();
   return (
-    <LicenseGate>
-      <Routes>
-        <Route
-          path="/login"
-          element={
-            getRole() === null ? (
-              <LoginPage />
-            ) : (
-              <Navigate to={homeFor(getRole())} replace />
-            )
+    <>
+      <DocumentMeta />
+      <LicenseGate>
+        <Suspense
+          fallback={
+            <div className="p-6">
+              <DataLoading label={t("Loading…")} />
+            </div>
           }
-        />
-        <Route
-          path="/dashboard"
-          element={
-            <OperatorRoute>
-              <DashboardPage />
-            </OperatorRoute>
-          }
-        />
-        <Route
-          path="/student"
-          element={
-            <StudentRoute>
-              <StudentLayout />
-            </StudentRoute>
-          }
-        />
-        <Route
-          path="/teacher"
-          element={
-            <TeacherRoute>
-              <TeacherLayout />
-            </TeacherRoute>
-          }
-        />
-        <Route
-          path="*"
-          element={
-            <Navigate
-              to={
-                getRole() === "student"
-                  ? "/student"
-                  : getRole() === "teacher"
-                    ? "/teacher"
-                    : "/login"
+        >
+          <Routes>
+            <Route
+              path="/login"
+              element={
+                getRole() === null ? (
+                  <LoginPage />
+                ) : (
+                  <Navigate to={homeFor(getRole())} replace />
+                )
               }
-              replace
             />
-          }
-        />
-      </Routes>
-    </LicenseGate>
+            <Route
+              path="/dashboard"
+              element={
+                <OperatorRoute>
+                  <DashboardPage />
+                </OperatorRoute>
+              }
+            />
+            <Route
+              path="/student"
+              element={
+                <StudentRoute>
+                  <StudentLayout />
+                </StudentRoute>
+              }
+            />
+            <Route
+              path="/teacher"
+              element={
+                <TeacherRoute>
+                  <TeacherLayout />
+                </TeacherRoute>
+              }
+            />
+            <Route
+              path="*"
+              element={
+                <Navigate
+                  to={
+                    getRole() === "student"
+                      ? "/student"
+                      : getRole() === "teacher"
+                        ? "/teacher"
+                        : "/login"
+                  }
+                  replace
+                />
+              }
+            />
+          </Routes>
+        </Suspense>
+      </LicenseGate>
+    </>
   );
 }

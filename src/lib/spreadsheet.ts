@@ -1,17 +1,19 @@
-import * as XLSX from "xlsx";
-
 /**
  * Single entry point for every spreadsheet read/write in the app.
  *
  * Why this module exists:
- * - `xlsx@0.18.5` (the last version published to npm) is unmaintained on npm and
- *   has known advisories. Keeping parsing inside one wrapper lets us cap the
- *   attack surface (file size, row/column counts, workbook shape) without
- *   touching the import/export flows.
+ * - Spreadsheet parsing/writing is isolated here so UI components never import
+ *   the engine directly. The engine is loaded on demand (`import("xlsx")`), so
+ *   the initial bundle does not pay for a library that only runs when someone
+ *   imports or exports a file.
+ * - Uploads are capped (size, rows, columns) before the parser sees them and
+ *   the payload is checked against workbook/ZIP signatures.
  * - Exports are sanitized against CSV/Excel formula injection (a cell starting
  *   with `=`, `@`, `+cmd`, `-cmd`, TAB or CR would otherwise be executed by
  *   Excel when the file is opened).
- * - Views never import `xlsx` directly; swapping the engine later is one file.
+ * - `xlsx` is pinned to the maintained SheetJS 0.20.x tarball in package.json,
+ *   which carries the fixes for the npm 0.18.5 prototype-pollution and ReDoS
+ *   advisories.
  */
 
 /** Uploads above this size are rejected before the parser sees them. */
@@ -39,6 +41,22 @@ export class SpreadsheetError extends Error {
     super(message);
     this.name = "SpreadsheetError";
   }
+}
+
+type XlsxModule = typeof import("xlsx");
+
+let xlsxPromise: Promise<XlsxModule> | null = null;
+
+/** Loads the engine once and keeps the promise for later calls. */
+async function loadXlsx(): Promise<XlsxModule> {
+  if (!xlsxPromise) {
+    xlsxPromise = import("xlsx").catch((error: unknown) => {
+      // Let a later call retry instead of caching a rejected promise forever.
+      xlsxPromise = null;
+      throw error;
+    });
+  }
+  return xlsxPromise;
 }
 
 /** ZIP (`xlsx`/`xlsm`) and legacy OLE (`xls`) signatures. */
@@ -72,10 +90,7 @@ function looksLikeDelimitedText(bytes: Uint8Array): boolean {
   return true;
 }
 
-function assertReadable(
-  bytes: Uint8Array,
-  maxBytes: number,
-): void {
+function assertReadable(bytes: Uint8Array, maxBytes: number): void {
   if (bytes.length === 0) {
     throw new SpreadsheetError("The spreadsheet file is empty.");
   }
@@ -84,26 +99,25 @@ function assertReadable(
       maxBytes >= 1024 * 1024
         ? `${Math.round(maxBytes / (1024 * 1024))} MB`
         : `${Math.round(maxBytes / 1024)} KB`;
-    throw new SpreadsheetError(
-      `The spreadsheet is larger than ${label}.`,
-    );
+    throw new SpreadsheetError(`The spreadsheet is larger than ${label}.`);
   }
   if (!looksLikeWorkbook(bytes) && !looksLikeDelimitedText(bytes)) {
     throw new SpreadsheetError("Unsupported spreadsheet format.");
   }
 }
 
-function readRowsFromBytes(
+async function readRowsFromBytes(
   bytes: Uint8Array,
   options: ReadSpreadsheetOptions = {},
-): SpreadsheetRow[] {
+): Promise<SpreadsheetRow[]> {
   const maxBytes = options.maxBytes ?? SPREADSHEET_MAX_BYTES;
   const maxRows = options.maxRows ?? SPREADSHEET_MAX_ROWS;
   const maxColumns = options.maxColumns ?? SPREADSHEET_MAX_COLUMNS;
 
   assertReadable(bytes, maxBytes);
 
-  let workbook: XLSX.WorkBook;
+  const XLSX = await loadXlsx();
+  let workbook: XlsxModule["WorkBook"];
   try {
     // `sheetRows` stops the parser early instead of materialising a huge sheet.
     workbook = XLSX.read(bytes, { type: "array", sheetRows: maxRows + 1 });
@@ -123,9 +137,7 @@ function readRowsFromBytes(
   });
 
   if (rows.length > maxRows) {
-    throw new SpreadsheetError(
-      `The spreadsheet has more than ${maxRows} rows.`,
-    );
+    throw new SpreadsheetError(`The spreadsheet has more than ${maxRows} rows.`);
   }
   const widest = rows.reduce((width, row) => Math.max(width, row.length), 0);
   if (widest > maxColumns) {
@@ -146,10 +158,10 @@ export async function readSpreadsheetRows(
 }
 
 /** Reads the first sheet of already-loaded bytes (used by the restore flow). */
-export function readSpreadsheetRowsFromBytes(
+export async function readSpreadsheetRowsFromBytes(
   bytes: Uint8Array,
   options: ReadSpreadsheetOptions = {},
-): SpreadsheetRow[] {
+): Promise<SpreadsheetRow[]> {
   return readRowsFromBytes(bytes, options);
 }
 
@@ -167,13 +179,16 @@ export function dateToDayString(value: Date): string {
   return `${value.getFullYear()}-${pad2(value.getMonth() + 1)}-${pad2(value.getDate())}`;
 }
 
-/** Excel time serial (e.g. 0.5) → `HH:mm`; falls back to "" on bad input. */
+/**
+ * Excel time serial (e.g. 0.5) → `HH:mm`; falls back to "" on bad input.
+ * Implemented locally so importing a CSV never needs to load the engine.
+ */
 export function formatSpreadsheetTime(value: number): string {
-  try {
-    return XLSX.SSF.format("hh:mm", value);
-  } catch {
-    return "";
-  }
+  if (!Number.isFinite(value)) return "";
+  const minutesInDay = 24 * 60;
+  const dayFraction = ((value % 1) + 1) % 1;
+  const minutes = Math.round(dayFraction * minutesInDay) % minutesInDay;
+  return `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)}`;
 }
 
 // ---------------------------------------------------------------- export --
@@ -199,10 +214,11 @@ function sanitizeRows(rows: SpreadsheetRow[]): SpreadsheetRow[] {
 }
 
 /** Builds workbook bytes without triggering a download. */
-export function spreadsheetWorkbookBytes(
+export async function spreadsheetWorkbookBytes(
   sheetName: string,
   rows: SpreadsheetRow[],
-): ArrayBuffer {
+): Promise<ArrayBuffer> {
+  const XLSX = await loadXlsx();
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(
     workbook,
@@ -216,11 +232,12 @@ export function spreadsheetWorkbookBytes(
 }
 
 /** Builds a one-sheet workbook and downloads it as `fileName`. */
-export function writeSpreadsheetFile(
+export async function writeSpreadsheetFile(
   fileName: string,
   sheetName: string,
   rows: SpreadsheetRow[],
-): void {
+): Promise<void> {
+  const XLSX = await loadXlsx();
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(
     workbook,

@@ -12,6 +12,7 @@
 import { Component } from "react";
 import type { ErrorInfo, ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -20,10 +21,92 @@ interface ErrorBoundaryProps {
    * the error and a `reset` callback (e.g. to navigate away or retry).
    */
   fallback?: ReactNode | ((error: Error, reset: () => void) => ReactNode);
+  /** Full-viewport treatment for the application root boundary. */
+  fullScreen?: boolean;
+  /** Optional "safe view" link, used by the root boundary (e.g. `/login`). */
+  safeHref?: string;
 }
 
 interface ErrorBoundaryState {
   error: Error | null;
+}
+
+interface ErrorFallbackProps {
+  error: Error;
+  reset: () => void;
+  fullScreen?: boolean;
+  safeHref?: string;
+}
+
+/**
+ * Localized default fallback. It is a function component (not the class) so the
+ * copy follows the active language through `useI18n`.
+ */
+function ErrorFallback({
+  error,
+  reset,
+  fullScreen = false,
+  safeHref,
+}: ErrorFallbackProps) {
+  const { t } = useI18n();
+
+  const actions = (
+    <>
+      <Button variant="outline" size="sm" onClick={reset}>
+        {t("Try again")}
+      </Button>
+      {fullScreen && (
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => window.location.reload()}
+        >
+          {t("Reload page")}
+        </Button>
+      )}
+      {fullScreen && safeHref && (
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            window.location.href = safeHref;
+          }}
+        >
+          {t("Back to login")}
+        </Button>
+      )}
+    </>
+  );
+
+  if (fullScreen) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background p-6">
+        <div className="w-full max-w-md text-center">
+          <p className="text-lg font-semibold text-destructive">
+            {t("This section could not be displayed.")}
+          </p>
+          <p className="mt-2 break-words text-sm text-muted-foreground">
+            {error.message || t("An unexpected error occurred.")}
+          </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            {actions}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-4">
+      <p className="text-sm font-medium text-destructive">
+        {t("This section could not be displayed.")}
+      </p>
+      <p className="mt-1 text-sm text-muted-foreground">
+        {error.message || t("An unexpected error occurred.")}
+      </p>
+      <div className="mt-3">{actions}</div>
+    </div>
+  );
 }
 
 export default class ErrorBoundary extends Component<
@@ -50,22 +133,17 @@ export default class ErrorBoundary extends Component<
     const { error } = this.state;
     if (!error) return this.props.children;
 
-    const { fallback } = this.props;
+    const { fallback, fullScreen, safeHref } = this.props;
     if (typeof fallback === "function") return fallback(error, this.reset);
     if (fallback !== undefined) return fallback;
 
     return (
-      <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-4">
-        <p className="text-sm font-medium text-destructive">
-          This section could not be displayed.
-        </p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {error.message || "An unexpected error occurred."}
-        </p>
-        <Button variant="outline" size="sm" className="mt-3" onClick={this.reset}>
-          Try again
-        </Button>
-      </div>
+      <ErrorFallback
+        error={error}
+        reset={this.reset}
+        fullScreen={fullScreen}
+        safeHref={safeHref}
+      />
     );
   }
 }

@@ -37,19 +37,49 @@ const GUARD_STATE_KEY = "ssmViewGuard";
  */
 export default function ViewHistoryProvider({
   root,
+  storageKey,
+  resolveSection,
   children,
 }: {
   /** The portal's primary page, e.g. `{ key: "dashboard", label: "Dashboard" }`. */
   root: { key: string; label: string };
+  /**
+   * Session-storage key used to restore the last section after a browser
+   * refresh. Scope it per role so the three portals never share a section.
+   */
+  storageKey?: string;
+  /**
+   * Resolves a stored section key to a known section (current label included).
+   * Returning `null` discards an unknown/removed section instead of rendering
+   * a blank page.
+   */
+  resolveSection?: (key: string) => { key: string; label: string } | null;
   children: ReactNode;
 }) {
-  const [entries, setEntries] = useState<ViewHistoryEntry[]>(() => [
-    { id: 0, kind: "section", key: root.key, label: root.label },
-  ]);
+  const [entries, setEntries] = useState<ViewHistoryEntry[]>(() => {
+    const base: ViewHistoryEntry[] = [
+      { id: 0, kind: "section", key: root.key, label: root.label },
+    ];
+    if (!storageKey) return base;
+    try {
+      const saved = window.sessionStorage.getItem(storageKey);
+      if (!saved || saved === root.key) return base;
+      const section = resolveSection?.(saved);
+      if (!section || section.key === root.key) return base;
+      // Keep the dashboard beneath the restored section, so the header arrow
+      // and the browser Back button still return to it.
+      return [
+        ...base,
+        { id: 1, kind: "section", key: section.key, label: section.label },
+      ];
+    } catch {
+      return base;
+    }
+  });
   // `entries` mirrored synchronously: a popstate handler and a rapid second
   // click must see the stack they just changed, not the previous render's.
   const entriesRef = useRef(entries);
-  const nextIdRef = useRef(1);
+  const nextIdRef = useRef(entries.length);
   // True while the synthetic entry sits ahead of the current URL.
   const guardRef = useRef(false);
   // Number of `history.back()` calls this provider started itself; their
@@ -180,6 +210,17 @@ export default function ViewHistoryProvider({
     }
     return entries[0];
   }, [entries]);
+
+  // Remember the visible section (including the root) so a browser refresh
+  // restores it instead of dropping the user back on the dashboard.
+  useEffect(() => {
+    if (!storageKey) return;
+    try {
+      window.sessionStorage.setItem(storageKey, currentSection.key);
+    } catch {
+      // Private mode/quota: restoring is a convenience, never a requirement.
+    }
+  }, [storageKey, currentSection.key]);
 
   const value = useMemo<ViewHistory>(
     () => ({

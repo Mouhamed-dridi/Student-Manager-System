@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { errorMessage, listStudents, listTeachers } from "@/lib/api";
 import { useBranding } from "@/lib/branding";
+import { useI18n } from "@/lib/i18n";
 import { setRole, setCurrentStudentId, setCurrentTeacherId } from "@/lib/session";
 
 const BLOCKED_MESSAGE = "Access has been blocked by the center.";
@@ -14,6 +15,7 @@ const INVALID_MESSAGE = "Incorrect name or password.";
 
 export default function LoginPage() {
   const navigate = useNavigate();
+  const { t } = useI18n();
   // Settings are fetched once at bootstrap in main.tsx (center_settings row 1)
   // and published here, so the branding costs no extra request and survives
   // every Save through the reactive store.
@@ -46,7 +48,7 @@ export default function LoginPage() {
       const teacher = teachers.find((t) => t.fullName.trim() === query);
       if (teacher && teacher.password === password) {
         if (teacher.blocked === true) {
-          setError(BLOCKED_MESSAGE);
+          setError(t(BLOCKED_MESSAGE));
           return;
         }
         setRole("teacher");
@@ -60,7 +62,7 @@ export default function LoginPage() {
       );
       if (student && student.password === password) {
         if (student.blocked === true) {
-          setError(BLOCKED_MESSAGE);
+          setError(t(BLOCKED_MESSAGE));
           return;
         }
         setRole("student");
@@ -69,7 +71,7 @@ export default function LoginPage() {
         return;
       }
 
-      setError(INVALID_MESSAGE);
+      setError(t(INVALID_MESSAGE));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -84,12 +86,12 @@ export default function LoginPage() {
           {logoUrl && (
             <img
               src={logoUrl}
-              alt="University logo"
+              alt={t("University logo")}
               className="mx-auto mb-4 h-16 w-auto max-w-[12rem] object-contain"
             />
           )}
           <CardTitle className="text-2xl font-semibold">
-            {systemName} Login
+            {t("{system} Login", { system: systemName })}
           </CardTitle>
           {universityName && (
             <p className="mt-1 text-sm text-muted-foreground">
@@ -100,48 +102,50 @@ export default function LoginPage() {
         <CardContent>
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-2">
-              <Label htmlFor="name">Name</Label>
+              <Label htmlFor="name">{t("Name")}</Label>
               <Input
                 id="name"
-                placeholder="Enter your name"
+                placeholder={t("Enter your name")}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
               />
             </div>
             <div className="space-y-2">
-            <Label htmlFor="password">Password</Label>
-            <div className="relative">
-              <Input
-                id="password"
-                type={showPassword ? "text" : "password"}
-                placeholder="Enter your password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="pr-8"
-                required
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={showPassword ? "Hide password" : "Show password"}
-                className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                onClick={() => setShowPassword((visible) => !visible)}
-              >
-                {showPassword ? (
-                  <EyeOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
-              </Button>
-            </div>
+              <Label htmlFor="password">{t("Password")}</Label>
+              <div className="relative">
+                <Input
+                  id="password"
+                  type={showPassword ? "text" : "password"}
+                  placeholder={t("Enter your password")}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="pr-8"
+                  required
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={
+                    showPassword ? t("Hide password") : t("Show password")
+                  }
+                  className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  onClick={() => setShowPassword((visible) => !visible)}
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </div>
             </div>
             {error && (
               <p className="text-sm text-destructive">{error}</p>
             )}
             <Button type="submit" className="w-full" disabled={submitting}>
-              {submitting ? "Checking…" : "Login"}
+              {submitting ? t("Checking…") : t("Login")}
             </Button>
           </form>
         </CardContent>

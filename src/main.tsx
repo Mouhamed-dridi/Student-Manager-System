@@ -8,6 +8,7 @@ import { config } from "@fortawesome/fontawesome-svg-core";
 import "@fortawesome/fontawesome-svg-core/styles.css";
 import "./index.css";
 import App from "./App.tsx";
+import ErrorBoundary from "@/components/ErrorBoundary";
 import { applyDarkMode, getCachedSettings, getSettings } from "@/lib/api";
 import { setBrandingFromSettings } from "@/lib/branding";
 import { setLanguage, syncLanguageFromSettings } from "@/lib/i18n";
@@ -26,8 +27,10 @@ getSettings()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <BrowserRouter>
-      <App />
-    </BrowserRouter>
+    <ErrorBoundary fullScreen safeHref="/login">
+      <BrowserRouter>
+        <App />
+      </BrowserRouter>
+    </ErrorBoundary>
   </StrictMode>
 );

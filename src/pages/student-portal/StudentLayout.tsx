@@ -109,9 +109,19 @@ function clearStudentSession() {
 
 export default function StudentLayout() {
   const { t } = useI18n();
+  const resolveSection = (key: string) => {
+    for (const item of menuItems) {
+      if (item.key === key) return { key, label: t(item.label) };
+      const child = item.children?.find((entry) => entry.key === key);
+      if (child) return { key, label: t(child.label) };
+    }
+    return null;
+  };
   return (
     <ViewHistoryProvider
       root={{ key: "dashboard", label: t("Dashboard") }}
+      storageKey="ssm-active-section:student"
+      resolveSection={resolveSection}
     >
       <StudentShell />
     </ViewHistoryProvider>

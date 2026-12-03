@@ -25,13 +25,14 @@ import { DataError, DataLoading } from "@/components/DataState";
 import CustomizeWidgetsDialog from "@/components/dashboard/CustomizeWidgetsDialog";
 import { DashboardWidgetStat } from "@/components/dashboard/DashboardWidgets";
 import PersonalizeDashboardButton from "@/components/dashboard/PersonalizeDashboardButton";
-import { errorMessage, getDashboardStats, type DashboardStats } from "@/lib/api";
+import { errorMessage, getCachedSettings, getDashboardStats, getSettings, type DashboardStats } from "@/lib/api";
 import {
   dashboardWidgetsKey,
   loadWidgetPrefs,
   saveWidgetPrefs,
   widgetStatGridClass,
 } from "@/lib/dashboardWidgets";
+import { DEFAULT_CURRENCY, formatMoney } from "@/pages/pay/paymentTypes";
 import { cn } from "@/lib/utils";
 import {
   OPERATOR_WIDGETS,
@@ -50,16 +51,12 @@ const CHART_COLORS = [
 
 const OPERATOR_KEY = dashboardWidgetsKey("operator");
 
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-  }).format(value);
-}
-
 export default function DashboardPage() {
   const t = useT();
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [currency, setCurrency] = useState(
+    () => getCachedSettings().currency?.trim() || DEFAULT_CURRENCY,
+  );
   const [error, setError] = useState<string | null>(null);
   // Which cards/charts are visible; persisted per browser (src/lib/dashboardWidgets.ts).
   const [widgets, setWidgets] = useState<OperatorWidgetPrefs>(() =>
@@ -76,6 +73,15 @@ export default function DashboardPage() {
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err));
       });
+    // Currency is a center setting; the cached value paints instantly and this
+    // read keeps the dashboard in step with the Payments view after a Save.
+    getSettings()
+      .then((settings) => {
+        if (!cancelled) {
+          setCurrency(settings.currency?.trim() || DEFAULT_CURRENCY);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -83,7 +89,7 @@ export default function DashboardPage() {
 
   if (error) return <DataError message={error} />;
   if (!stats)
-    return <DataLoading label="Loading dashboard…" />;
+    return <DataLoading label={t("Loading dashboard…")} />;
 
   const kpiCount = [
     widgets.activeStudents,
@@ -106,33 +112,35 @@ export default function DashboardPage() {
           {widgets.activeStudents && (
             <DashboardWidgetStat
               icon={Users}
-              label="Active Students"
+              label={t("Active Students")}
               value={String(stats.studentCount)}
-              hint="Students available for login"
+              hint={t("Students available for login")}
             />
           )}
           {widgets.teachers && (
             <DashboardWidgetStat
               icon={GraduationCap}
-              label="Teachers"
+              label={t("Teachers")}
               value={String(stats.teacherCount)}
-              hint="Active teaching staff"
+              hint={t("Active teaching staff")}
             />
           )}
           {widgets.attendanceRate && (
             <DashboardWidgetStat
               icon={CalendarCheck}
-              label="Attendance Rate"
+              label={t("Attendance Rate")}
               value={`${stats.attendanceRate.toFixed(1)}%`}
-              hint="Presence density, last 30 days"
+              hint={t("Presence density, last 30 days")}
             />
           )}
           {widgets.revenueThisMonth && (
             <DashboardWidgetStat
               icon={Wallet}
-              label="Revenue This Month"
-              value={formatCurrency(stats.monthlyRevenue)}
-              hint={`${formatCurrency(stats.pendingAmount)} pending`}
+              label={t("Revenue This Month")}
+              value={formatMoney(stats.monthlyRevenue, currency)}
+              hint={t("{amount} pending", {
+                amount: formatMoney(stats.pendingAmount, currency),
+              })}
             />
           )}
         </div>
@@ -148,7 +156,7 @@ export default function DashboardPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">
-                Revenue — Paid (6 months)
+                {t("Revenue — Paid (6 months)")}
               </CardTitle>
             </CardHeader>
             <CardContent className="h-72">
@@ -165,7 +173,7 @@ export default function DashboardPage() {
                   <XAxis dataKey="month" tick={{ fontSize: 12 }} />
                   <YAxis tick={{ fontSize: 12 }} />
                   <Tooltip
-                    formatter={(value) => formatCurrency(Number(value))}
+                    formatter={(value) => formatMoney(Number(value), currency)}
                   />
                   <Line
                     type="monotone"
@@ -188,7 +196,7 @@ export default function DashboardPage() {
             <CardContent className="h-72">
               {stats.revenueByPlan.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
-                  No paid payments yet.
+                  {t("No paid payments yet.")}
                 </p>
               ) : (
                 <ResponsiveContainer width="100%" height="100%">
@@ -211,7 +219,9 @@ export default function DashboardPage() {
                       ))}
                     </Pie>
                     <Tooltip
-                      formatter={(value) => formatCurrency(Number(value))}
+                      formatter={(value) =>
+                        formatMoney(Number(value), currency)
+                      }
                     />
                     <Legend />
                   </PieChart>
@@ -228,7 +238,7 @@ export default function DashboardPage() {
           <CardContent className="h-72">
             {stats.studentsByProgram.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                No enrolled students yet.
+                {t("No enrolled students yet.")}
               </p>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
@@ -246,7 +256,7 @@ export default function DashboardPage() {
                   <Tooltip />
                   <Bar
                     dataKey="count"
-                    name="Students"
+                    name={t("Students")}
                     fill={CHART_COLORS[0]}
                     radius={[4, 4, 0, 0]}
                   />

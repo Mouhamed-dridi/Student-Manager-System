@@ -17,6 +17,8 @@ import {
 import PersonalizeDashboardButton from "@/components/dashboard/PersonalizeDashboardButton";
 import {
   errorMessage,
+  getCachedSettings,
+  getSettings,
   listExams,
   listPayments,
   listPublications,
@@ -35,7 +37,11 @@ import { loadScheduledCourses } from "@/lib/trainings";
 import type { CourseMaterial, ScheduledCourseView } from "@/lib/trainings";
 import { cn } from "@/lib/utils";
 import type { ExamRecord } from "@/pages/teacher-portal/exams";
-import type { Payment } from "@/pages/pay/paymentTypes";
+import {
+  DEFAULT_CURRENCY,
+  formatMoney,
+  type Payment,
+} from "@/pages/pay/paymentTypes";
 import type { Publication } from "@/pages/publications/publicationTypes";
 import type { Student } from "@/pages/students/StudentForm";
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
@@ -95,13 +101,6 @@ function formatDate(value: string): string {
   });
 }
 
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-  }).format(value);
-}
-
 /** The next scheduled course from today onwards (falls back to the first). */
 function nextUpcoming(
   courses: ScheduledCourseView[],
@@ -126,6 +125,10 @@ export default function StudentDashboardPage() {
   // undefined = session record still loading; null = record is gone.
   const [student, setStudent] = useState<Student | null | undefined>(undefined);
   const [data, setData] = useState<StudentDashboardData | null>(null);
+  // Center currency, cached first so the first paint is not USD-based.
+  const [currency, setCurrency] = useState(
+    () => getCachedSettings().currency?.trim() || DEFAULT_CURRENCY,
+  );
   // Keyed per student record so two students sharing a browser keep their own
   // layout (src/lib/dashboardWidgets.ts).
   const [prefs, setPrefs] = useState<StudentWidgetPrefs | null>(null);
@@ -208,6 +211,20 @@ export default function StudentDashboardPage() {
       setError(errorMessage(err));
     }
   }, [t]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getSettings()
+      .then((settings) => {
+        if (!cancelled) {
+          setCurrency(settings.currency?.trim() || DEFAULT_CURRENCY);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -337,7 +354,7 @@ export default function StudentDashboardPage() {
                   hint={
                     data.pendingPayments.length > 0
                       ? t("{amount} outstanding", {
-                          amount: formatCurrency(pendingTotal),
+                          amount: formatMoney(pendingTotal, currency),
                         })
                       : t("Nothing outstanding")
                   }

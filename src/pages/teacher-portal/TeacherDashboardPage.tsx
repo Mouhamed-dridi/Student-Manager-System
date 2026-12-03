@@ -38,6 +38,7 @@ import type { Publication } from "@/pages/publications/publicationTypes";
 import type { Student } from "@/pages/students/StudentForm";
 import type { Teacher } from "@/pages/teachers/TeacherForm";
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
+import { useI18n } from "@/lib/i18n";
 import { loadCurrentTeacher } from "./currentTeacher";
 import {
   TEACHER_WIDGETS,
@@ -83,6 +84,7 @@ function latestDate(records: AttendanceRecord[]): string | null {
 }
 
 export default function TeacherDashboardPage() {
+  const { t } = useI18n();
   const [teacher, setTeacher] = useState<Teacher | null | undefined>(undefined);
   const [data, setData] = useState<TeacherDashboardData | null>(null);
   // Keyed per teacher record so two teachers sharing a browser keep their own
@@ -182,24 +184,25 @@ export default function TeacherDashboardPage() {
   });
 
   if (teacher === undefined) {
-    return <DataLoading label="Loading your dashboard…" />;
+    return <DataLoading label={t("Loading your dashboard…")} />;
   }
 
   if (teacher === null) {
     return (
       <p className="text-sm text-muted-foreground">
-        Your teacher record could not be found. It may have been removed by the
-        administration.
+        {t(
+          "Your teacher record could not be found. It may have been removed by the administration.",
+        )}
       </p>
     );
   }
 
   if (!prefs) {
-    return <DataLoading label="Loading your dashboard…" />;
+    return <DataLoading label={t("Loading your dashboard…")} />;
   }
 
   const firstName =
-    teacher.fullName.trim().split(/\s+/)[0] || "Teacher";
+    teacher.fullName.trim().split(/\s+/)[0] || t("Teacher");
   const kpiCount = [
     prefs.classes,
     prefs.students,
@@ -212,7 +215,9 @@ export default function TeacherDashboardPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-2xl font-semibold">Welcome back, {firstName}</h2>
+        <h2 className="text-2xl font-semibold">
+          {t("Welcome back, {name}", { name: firstName })}
+        </h2>
         <PersonalizeDashboardButton onClick={() => setCustomizeOpen(true)} />
       </div>
 
@@ -221,14 +226,12 @@ export default function TeacherDashboardPage() {
       {error && <DataError message={error} />}
 
       {!data ? (
-        !error && <DataLoading label="Loading your dashboard…" />
+        !error && <DataLoading label={t("Loading your dashboard…")} />
       ) : visibleCount === 0 ? (
         <p className="rounded-lg border border-dashed p-6 text-sm text-muted-foreground">
-          All widgets are hidden. Use{" "}
-          <span className="font-medium text-foreground">
-            Personalize your dashboard
-          </span>{" "}
-          to bring some back.
+          {t("All widgets are hidden. Use {action} to bring some back.", {
+            action: t("Personalize your dashboard"),
+          })}
         </p>
       ) : (
         <>
@@ -237,28 +240,30 @@ export default function TeacherDashboardPage() {
               {prefs.classes && (
                 <DashboardWidgetStat
                   icon={BookOpen}
-                  label="Assigned Classes"
+                  label={t("Assigned Classes")}
                   value={String(data.courses.length)}
-                  hint="Courses attached to your class"
+                  hint={t("Courses attached to your class")}
                 />
               )}
               {prefs.students && (
                 <DashboardWidgetStat
                   icon={Users}
-                  label="Active Students"
+                  label={t("Active Students")}
                   value={String(data.students.length)}
-                  hint="Students matched to your courses"
+                  hint={t("Students matched to your courses")}
                 />
               )}
               {prefs.attendance && (
                 <DashboardWidgetStat
                   icon={CalendarCheck}
-                  label="Attendance Tracking"
+                  label={t("Attendance Tracking")}
                   value={String(attendanceCount)}
                   hint={
                     lastAttendance
-                      ? `Last entry ${formatDay(lastAttendance)}`
-                      : "No entries logged yet"
+                      ? t("Last entry {date}", {
+                          date: formatDay(lastAttendance),
+                        })
+                      : t("No entries logged yet")
                   }
                 />
               )}
@@ -274,12 +279,12 @@ export default function TeacherDashboardPage() {
             >
               {prefs.planning && (
                 <DashboardWidgetCard
-                  title="Upcoming Planning / Schedule"
-                  subtitle="From today onwards"
+                  title={t("Upcoming Planning / Schedule")}
+                  subtitle={t("From today onwards")}
                 >
                   {data.planning.length === 0 ? (
                     <DashboardWidgetEmpty>
-                      No sessions planned for the days ahead.
+                      {t("No sessions planned for the days ahead.")}
                     </DashboardWidgetEmpty>
                   ) : (
                     <ul className="divide-y">
@@ -290,12 +295,12 @@ export default function TeacherDashboardPage() {
                         >
                           <div className="min-w-0">
                             <p className="truncate text-sm font-medium">
-                              {entry.course || "Untitled session"}
+                              {entry.course || t("Untitled session")}
                             </p>
                             <p className="mt-0.5 text-xs text-muted-foreground">
                               {[entry.className, entry.sessionTime]
                                 .filter(Boolean)
-                                .join(" · ") || "No class or time set"}
+                                .join(" · ") || t("No class or time set")}
                             </p>
                           </div>
                           <span className="shrink-0 text-xs text-muted-foreground">
@@ -310,14 +315,14 @@ export default function TeacherDashboardPage() {
 
               {prefs.quizzes && (
                 <DashboardWidgetCard
-                  title="Recent Submissions / Quizzes"
-                  subtitle="Answers received per quiz"
+                  title={t("Recent Submissions / Quizzes")}
+                  subtitle={t("Answers received per quiz")}
                 >
                   {quizError ? (
                     <p className="text-sm text-destructive">{quizError}</p>
                   ) : data.quizzes.length === 0 ? (
                     <DashboardWidgetEmpty>
-                      No quizzes created yet.
+                      {t("No quizzes created yet.")}
                     </DashboardWidgetEmpty>
                   ) : (
                     <ul className="divide-y">
@@ -328,16 +333,21 @@ export default function TeacherDashboardPage() {
                         >
                           <div className="min-w-0">
                             <p className="truncate text-sm font-medium">
-                              {quiz.title || "Untitled quiz"}
+                              {quiz.title || t("Untitled quiz")}
                             </p>
                             <p className="mt-0.5 text-xs text-muted-foreground">
-                              {quiz.isPublished ? "Published" : "Draft"} ·{" "}
-                              {quiz.questions.length} question
-                              {quiz.questions.length === 1 ? "" : "s"}
+                              {quiz.isPublished ? t("Live") : t("Draft")} ·{" "}
+                              {quiz.questions.length === 1
+                                ? t("1 question")
+                                : t("{count} questions", {
+                                    count: quiz.questions.length,
+                                  })}
                             </p>
                           </div>
                           <span className="shrink-0 text-xs text-muted-foreground">
-                            {responses} response{responses === 1 ? "" : "s"}
+                            {responses === 1
+                              ? t("1 response")
+                              : t("{count} responses", { count: responses })}
                           </span>
                         </li>
                       ))}
@@ -350,12 +360,12 @@ export default function TeacherDashboardPage() {
 
           {prefs.announcements && (
             <DashboardWidgetCard
-              title="Latest Announcements"
-              subtitle="Notices sent to teachers"
+              title={t("Latest Announcements")}
+              subtitle={t("Notices sent to teachers")}
             >
               {data.announcements.length === 0 ? (
                 <DashboardWidgetEmpty>
-                  No announcements yet.
+                  {t("No announcements yet.")}
                 </DashboardWidgetEmpty>
               ) : (
                 <ul className="divide-y">

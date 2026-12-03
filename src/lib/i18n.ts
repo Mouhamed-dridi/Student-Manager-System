@@ -106,6 +106,12 @@ const FRENCH: Record<string, string> = {
   Retry: "Réessayer",
   Search: "Rechercher",
   Loading: "Chargement",
+  "Loading…": "Chargement…",
+  "This section could not be displayed.":
+    "Cette section n'a pas pu être affichée.",
+  "Try again": "Réessayer",
+  "Reload page": "Recharger la page",
+  "Back to login": "Retour à la connexion",
   "Loading settings.": "Chargement des paramètres.",
   "Loading settings…": "Chargement des paramètres…",
   "Loading preferences…": "Chargement des préférences…",
@@ -814,6 +820,41 @@ const FRENCH: Record<string, string> = {
   "Personalize your dashboard": "Personnaliser le tableau de bord",
   "All widgets are hidden. Use {action} to bring some back.":
     "Tous les widgets sont masqués. Utilisez « {action} » pour en réafficher.",
+  "Loading dashboard…": "Chargement du tableau de bord…",
+  "Active Students": "Étudiants actifs",
+  "Students available for login": "Étudiants pouvant se connecter",
+  "Active teaching staff": "Équipe pédagogique active",
+  "Attendance Rate": "Taux de présence",
+  "Presence density, last 30 days": "Densité de présence, 30 derniers jours",
+  "Revenue This Month": "Revenus ce mois-ci",
+  "{amount} pending": "{amount} en attente",
+  "Revenue — Paid (6 months)": "Revenus — payés (6 mois)",
+  "No paid payments yet.": "Aucun paiement payé pour le moment.",
+  "No enrolled students yet.": "Aucun étudiant inscrit pour le moment.",
+
+  // ------------------------------------------------------- teacher dashboard
+  "Assigned Classes": "Classes assignées",
+  "Courses attached to your class": "Cours rattachés à votre classe",
+  "Students matched to your courses": "Étudiants associés à vos cours",
+  "Attendance Tracking": "Suivi des présences",
+  "Upcoming Planning / Schedule": "Planification / emploi du temps à venir",
+  "From today onwards": "À partir d'aujourd'hui",
+  "No sessions planned for the days ahead.":
+    "Aucune séance prévue pour les prochains jours.",
+  "Untitled session": "Séance sans titre",
+  "No class or time set": "Aucune classe ni horaire défini",
+  "Recent Submissions / Quizzes": "Soumissions / QCM récents",
+  "Answers received per quiz": "Réponses reçues par QCM",
+  "No quizzes created yet.": "Aucun QCM créé pour le moment.",
+  "Untitled quiz": "QCM sans titre",
+  Live: "En ligne",
+  Draft: "Brouillon",
+  "1 question": "1 question",
+  "{count} questions": "{count} questions",
+  "1 response": "1 réponse",
+  "{count} responses": "{count} réponses",
+  "Latest Announcements": "Dernières annonces",
+  "Notices sent to teachers": "Avis envoyés aux enseignants",
 
   // ------------------------------------------------------- student dashboard
   "Enrolled Courses": "Cours inscrits",
@@ -1294,6 +1335,17 @@ const FRENCH: Record<string, string> = {
     "Besoin d'aide ? Contactez le support à {email}.",
 
   // --------------------------------------------------------------------- auth
+  Login: "Connexion",
+  "{system} Login": "Connexion {system}",
+  "Enter your name": "Saisissez votre nom",
+  "Enter your password": "Saisissez votre mot de passe",
+  "Show password": "Afficher le mot de passe",
+  "Hide password": "Masquer le mot de passe",
+  "Access has been blocked by the center.":
+    "L'accès a été bloqué par le centre.",
+  "Incorrect name or password.": "Nom ou mot de passe incorrect.",
+  "Teacher Portal": "Portail enseignant",
+  "Student Manager System": "Système de gestion des étudiants",
   Logout: "Déconnexion",
   "Sign out": "Se déconnecter",
   "Are you sure you want to sign out of your session?":
