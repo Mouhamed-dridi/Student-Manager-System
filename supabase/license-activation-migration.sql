@@ -16,7 +16,7 @@
 --   1. `public.activate_license_key(p_key)` validates the key, derives the term
 --      from its prefix and stamps the expiration itself, so the expiration is
 --      never a value the browser chose.
---   2. The client key loses UPDATE on the four license columns, so a REST
+--   2. The client key loses INSERT/UPDATE on the four license columns, so a REST
 --      PATCH of `license_expires_at` is rejected outright.
 --   3. The client key loses DELETE on the row, so the "delete row 1 then insert
 --      a forged one" workaround is closed too.
@@ -41,7 +41,10 @@ returns table (
 )
 language plpgsql
 security definer
-set search_path = public
+-- Empty search_path: a SECURITY DEFINER function must not resolve unqualified
+-- names through a schema a caller could write to. Every object below is either
+-- schema-qualified or a pg_catalog function.
+set search_path = ''
 as $$
 declare
   v_key text := upper(btrim(coalesce(p_key, '')));
@@ -90,10 +93,46 @@ $$;
 revoke all on function public.activate_license_key(text) from public;
 grant execute on function public.activate_license_key(text) to anon, authenticated;
 
-revoke update (license_key, license_plan, license_status, license_expires_at)
-  on public.center_settings from anon, authenticated;
+-- COLUMN PRIVILEGES NEED A TABLE-LEVEL REVOKE FIRST.
+--
+-- `revoke update (license_key, ...)` on its own does NOTHING here. Supabase's
+-- default privileges grant the table-level INSERT/UPDATE/DELETE on every new
+-- `public` table to `anon` and `authenticated`, and PostgreSQL ignores a
+-- column-level REVOKE while a table-level GRANT is in place ("if a role has
+-- table-level SELECT, revoking column-level SELECT has no effect"). The table
+-- grant must be dropped first, then re-granted column by column without the
+-- four license columns.
+--
+-- `anon` keeps INSERT/UPDATE on the other columns because the cookie-login
+-- (legacy) mode saves Settings with the publishable key. `saveSettings()` never
+-- sends the license columns (see `centerRowFromSettings` in src/lib/api.ts), so
+-- Settings > Save keeps working while the expiry stays unreachable.
+--
+-- When a new column is added to center_settings, add it to this grant by
+-- re-running this file (the column list is rebuilt from the catalogue).
+do $$
+declare
+  v_cols text;
+begin
+  select string_agg(format('%I', c.column_name), ', ' order by c.ordinal_position)
+    into v_cols
+    from information_schema.columns c
+   where c.table_schema = 'public'
+     and c.table_name = 'center_settings'
+     and c.column_name not in (
+       'license_key', 'license_plan', 'license_status', 'license_expires_at'
+     );
 
-revoke delete on public.center_settings from anon, authenticated;
+  if v_cols is not null then
+    execute 'revoke insert, update, delete on public.center_settings from anon, authenticated';
+    execute format(
+      'grant insert (%s) on public.center_settings to anon, authenticated', v_cols
+    );
+    execute format(
+      'grant update (%s) on public.center_settings to anon, authenticated', v_cols
+    );
+  end if;
+end $$;
 
 -- ============================================================================
 -- Verification (read-only — run after applying)
@@ -103,7 +142,14 @@ revoke delete on public.center_settings from anon, authenticated;
 --      curl -s -X PATCH "$URL/rest/v1/center_settings?id=eq.1" \
 --        -H "apikey: $KEY" -H 'Content-Type: application/json' \
 --        -d '{"license_expires_at":"2099-01-01T00:00:00Z"}'
---    → 401/403 ("permission denied for table center_settings" / column)
+--    → 401/403/42501 ("permission denied for table center_settings")
+--
+-- 1b. A non-license column must still be writable (Settings > Save):
+--
+--      curl -s -X PATCH "$URL/rest/v1/center_settings?id=eq.1" \
+--        -H "apikey: $KEY" -H 'Content-Type: application/json' \
+--        -d '{"system_name":"SSM"}'
+--    → 204 / 200
 --
 -- 2. The function must still activate a well-formed key:
 --

@@ -13,18 +13,19 @@ import { Label } from "@/components/ui/label";
 
 interface ResetPasswordDialogProps {
   fullName: string;
-  defaultPassword: string;
+  /** Freshly generated password; the operator can replace it before saving. */
+  initialPassword: string;
   onSubmit: (password: string) => void;
   onClose: () => void;
 }
 
 export default function ResetPasswordDialog({
   fullName,
-  defaultPassword,
+  initialPassword,
   onSubmit,
   onClose,
 }: ResetPasswordDialogProps) {
-  const [password, setPassword] = useState(defaultPassword);
+  const [password, setPassword] = useState(initialPassword);
 
   const handleSave = () => {
     if (!password.trim()) return;

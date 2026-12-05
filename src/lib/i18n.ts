@@ -633,6 +633,10 @@ const FRENCH: Record<string, string> = {
   "Enter password": "Saisissez le mot de passe",
   "Teachers log in with their full name and this password.":
     "Les enseignants se connectent avec leur nom complet et ce mot de passe.",
+  "Students log in with their name or email and this password.":
+    "Les étudiants se connectent avec leur nom ou e-mail et ce mot de passe.",
+  "Temporary login password: {password}":
+    "Mot de passe temporaire : {password}",
   "Update Teacher": "Mettre à jour l'enseignant",
   Duplicate: "Doublon",
   New: "Nouveau",
@@ -1348,6 +1352,26 @@ const FRENCH: Record<string, string> = {
   "Enter your name or email": "Saisissez votre nom ou votre e-mail",
   "This name matches more than one account. Sign in with your email address.":
     "Ce nom correspond à plusieurs comptes. Connectez-vous avec votre adresse e-mail.",
+  "Enter your email address": "Saisissez votre adresse e-mail",
+  "Forgot password?": "Mot de passe oublié ?",
+  "Reset password": "Réinitialiser le mot de passe",
+  "Enter your email address and we'll send you a reset link.":
+    "Saisissez votre adresse e-mail et nous vous enverrons un lien de réinitialisation.",
+  "Send reset link": "Envoyer le lien",
+  "Sending…": "Envoi…",
+  "If that email exists, a reset link is on its way. Check your inbox.":
+    "Si cette adresse existe, un lien de réinitialisation est en route. Vérifiez votre boîte de réception.",
+  "This account is not linked to a profile yet. Contact an administrator.":
+    "Ce compte n'est pas encore relié à un profil. Contactez un administrateur.",
+  "Please confirm your email address first. Check your inbox.":
+    "Confirmez d'abord votre adresse e-mail. Vérifiez votre boîte de réception.",
+  "Email sign-in is disabled in Supabase. Enable it under Authentication → Providers, then try again.":
+    "La connexion par e-mail est désactivée dans Supabase. Activez-la dans Authentification → Fournisseurs, puis réessayez.",
+  "Too many sign-in attempts. Wait a moment and try again.":
+    "Trop de tentatives de connexion. Patientez un instant puis réessayez.",
+  "Sign-in failed. Please try again.": "La connexion a échoué. Veuillez réessayer.",
+  "The database login setup is incomplete. Run supabase/operators-auth-migration.sql in the Supabase SQL Editor, then reload.":
+    "La configuration de connexion de la base de données est incomplète. Exécutez supabase/operators-auth-migration.sql dans l'éditeur SQL de Supabase, puis rechargez.",
   "Teacher Portal": "Portail enseignant",
   "Student Manager System": "Système de gestion des étudiants",
   Logout: "Déconnexion",

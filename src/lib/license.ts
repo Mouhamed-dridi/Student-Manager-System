@@ -87,19 +87,6 @@ export function isValidLicenseKey(key: string): boolean {
 }
 
 /**
- * Activation date plus the prefix's term. Null when the key itself is invalid,
- * so callers can reject before touching the database.
- */
-export function licenseExpiryForKey(
-  key: string,
-  now: Date = new Date(),
-): Date | null {
-  const parsed = parseLicenseKey(key);
-  if (!parsed) return null;
-  return new Date(now.getTime() + parsed.plan.days * 86_400_000);
-}
-
-/**
  * Whole days left before `expiresAt`; 0 once it has passed, or when the column
  * is missing/unreadable. Deliberately not clamped to a plan term: a key stored
  * with a long expiry keeps counting down from the real timestamp.

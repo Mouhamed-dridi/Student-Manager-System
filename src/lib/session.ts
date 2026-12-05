@@ -1,6 +1,11 @@
 // Tiny cookie helpers that replace localStorage for session state.
 // Cookies are sent with every request but carry only tiny opaque values
 // (a role string and two UUIDs), so the overhead is negligible.
+//
+// In `VITE_AUTH_MODE=auth` these cookies are a UI hint only: the Supabase Auth
+// session is the real credential, and clearSession() also signs it out.
+
+import { signOut } from "@/lib/auth";
 
 function setCookie(key: string, value: string) {
   document.cookie = `${key}=${encodeURIComponent(value)}; path=/; max-age=86400; SameSite=Lax`;
@@ -64,4 +69,9 @@ export function clearSession() {
       // Storage can be unavailable in private mode; nothing to clear then.
     }
   }
+  // The Supabase session is the real credential, so ending the cookie session
+  // must end it too — including operators, who sign in through Supabase Auth
+  // even in legacy mode. No session means this is a no-op.
+  // Fire-and-forget: every caller is sync.
+  void signOut();
 }

@@ -25,8 +25,8 @@ function nameFromAuthUser(user: unknown): string | null {
 /**
  * Resolves the current Supabase auth user's display name (user_metadata.name
  * preferred, falling back to the email handle / phone), or `fallback` when no
- * auth session exists — the app's operator login (admin/admin123) has no
- * Supabase account, so it always lands on the fallback.
+ * auth session exists. Legacy teacher/student logins have no Supabase session,
+ * so they always land on the fallback.
  */
 export function useAuthDisplayName(fallback: string): string {
   const [name, setName] = useState<string | null>(null);

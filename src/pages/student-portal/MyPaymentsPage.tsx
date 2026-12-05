@@ -19,7 +19,7 @@ import { DataError, DataLoading } from "@/components/DataState";
 import {
   errorMessage,
   getSettings,
-  listPayments,
+  listPaymentsForStudent,
   subscribeToTable,
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
@@ -58,13 +58,15 @@ export default function MyPaymentsPage() {
   const loadData = useCallback(() => {
     const id = getCurrentStudentId();
     if (!id) return;
-    listPayments()
-      .then((all) => {
+    // Scoped to this student in the database: the portal never downloads the
+    // center's whole payments ledger to filter it here.
+    listPaymentsForStudent(id)
+      .then((mine) => {
         setError(null);
         setPayments(
-          all
-            .filter((p) => p.studentId === id)
-            .sort((a, b) => b.paymentDate.localeCompare(a.paymentDate)),
+          [...mine].sort((a, b) =>
+            b.paymentDate.localeCompare(a.paymentDate),
+          ),
         );
       })
       .catch((err) => setError(errorMessage(err)));

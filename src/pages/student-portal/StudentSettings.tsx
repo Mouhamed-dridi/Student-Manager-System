@@ -302,18 +302,22 @@ function ProfileTab({
     ) as Pick<Student, SocialKey>;
 
     try {
-      await updateStudentProfile(student.id, {
-        fullName,
-        program: student.program,
-        training: student.training,
-        phone: student.phone,
-        email: student.email,
-        location: location.trim() || undefined,
-        education: student.education,
-        age: Number.isFinite(parsedAge) ? parsedAge : undefined,
-        engagement: engagement.trim() || undefined,
-        ...socialPayload,
-      });
+      await updateStudentProfile(
+        student.id,
+        {
+          fullName,
+          program: student.program,
+          training: student.training,
+          phone: student.phone,
+          email: student.email,
+          location: location.trim() || undefined,
+          education: student.education,
+          age: Number.isFinite(parsedAge) ? parsedAge : undefined,
+          engagement: engagement.trim() || undefined,
+          ...socialPayload,
+        },
+        { preserveClass: true },
+      );
 
       await saveUserProfile({
         ...profileBase(),

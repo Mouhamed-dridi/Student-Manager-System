@@ -20,7 +20,7 @@ import {
   getCachedSettings,
   getSettings,
   listExams,
-  listPayments,
+  listPaymentsForStudent,
   listPublications,
   loadStudentAttendance,
   subscribeToTable,
@@ -147,7 +147,9 @@ export default function StudentDashboardPage() {
       setError(null);
       const [payments, attendance, scheduled, publications, allExams] =
         await Promise.all([
-          listPayments().catch(() => [] as Payment[]),
+          // Scoped to this student in the database (the KPI only counts the
+          // signed-in student's pending amounts).
+          listPaymentsForStudent(record.id).catch(() => [] as Payment[]),
           loadStudentAttendance(record.fullName).catch(
             () => [] as AttendanceRecord[],
           ),
@@ -194,8 +196,7 @@ export default function StudentDashboardPage() {
         courses: scheduled,
         materials,
         pendingPayments: payments.filter(
-          (payment) =>
-            payment.studentId === record.id && payment.status === "pending",
+          (payment) => payment.status === "pending",
         ),
         attendance,
         upcoming: exams,

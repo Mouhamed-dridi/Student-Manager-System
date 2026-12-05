@@ -1,79 +1,26 @@
 export type AccountKind = "students" | "teachers";
 
-// The User Management page swaps between the two people tables and a third,
-// not-yet-persisted operators/admins space.
-export type AccountTab = AccountKind | "operators";
+// Login passwords are no longer hardcoded defaults. Every new account gets a
+// fresh random password that the operator can read on screen and hand over; the
+// `legacy_login()` RPC compares it on the server and the SPA never selects the
+// plaintext column.
+//
+// There is no operator account kind: operators live in `public.operators` and
+// always sign in through Supabase Auth (see
+// supabase/operators-auth-migration.sql).
 
-// Display roles. Students/teachers have exactly one (their record type); the
-// operator space is the only place where Admin vs Operator is a real choice.
-export type AccountRole = "admin" | "operator" | "teacher" | "student";
-
-// Keys are the English dictionary copy, so `t(ROLE_LABEL_KEYS[role])` works.
-export const ROLE_LABEL_KEYS: Record<AccountRole, string> = {
-  admin: "Admin",
-  operator: "Operator",
-  teacher: "Teacher",
-  student: "Student",
-};
-
-export const OPERATOR_ROLES: AccountRole[] = ["admin", "operator"];
-
-export function roleForKind(kind: AccountKind): AccountRole {
-  return kind === "teachers" ? "teacher" : "student";
-}
-
-export function rolesForKind(kind: AccountKind | "operators"): AccountRole[] {
-  return kind === "operators" ? OPERATOR_ROLES : [roleForKind(kind)];
-}
-
-// Login passwords default by account kind.
-export const DEFAULT_TEACHER_PASSWORD = "tch123";
-export const DEFAULT_STUDENT_PASSWORD = "std123";
-export const DEFAULT_OPERATOR_PASSWORD = "opr123";
-
-export function defaultAccountPassword(kind: AccountKind): string {
-  return kind === "teachers"
-    ? DEFAULT_TEACHER_PASSWORD
-    : DEFAULT_STUDENT_PASSWORD;
-}
-
-// No ambiguous glyphs (0/O, 1/l/I) — these passwords get read aloud and typed
-// by hand, so legibility beats raw entropy here.
+// No 0/O, 1/l/I: these passwords get read off a screen and typed by hand.
 const PASSWORD_ALPHABET =
   "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+const PASSWORD_LENGTH = 12;
 
-/** Generates a readable random password (12 characters by default). */
-export function generatePassword(length = 12): string {
-  const values = new Uint32Array(length);
-  if (
-    typeof crypto !== "undefined" &&
-    typeof crypto.getRandomValues === "function"
-  ) {
-    crypto.getRandomValues(values);
-  } else {
-    for (let i = 0; i < length; i += 1) {
-      values[i] = Math.floor(Math.random() * 0xffffffff);
-    }
+/** A random login password (12 chars, no ambiguous glyphs). */
+export function generatePassword(length: number = PASSWORD_LENGTH): string {
+  const bytes = new Uint32Array(length);
+  crypto.getRandomValues(bytes);
+  let password = "";
+  for (let i = 0; i < length; i += 1) {
+    password += PASSWORD_ALPHABET[bytes[i] % PASSWORD_ALPHABET.length];
   }
-  return Array.from(
-    values,
-    (value) => PASSWORD_ALPHABET[value % PASSWORD_ALPHABET.length],
-  ).join("");
-}
-
-// Structural view of any record that can own a login account. The index
-// signature keeps every other field (program, phone, ...) intact on write.
-export interface AccountRecord {
-  id: string;
-  fullName?: string;
-  password?: string;
-  blocked?: boolean;
-  [key: string]: unknown;
-}
-
-// "Has an account" simply means the record carries a password. The schema
-// makes `password` NOT NULL, and deleting an account sets it to NULL, so a
-// non-null (even empty-string) password is an account.
-export function hasAccount(record: { password?: string }): boolean {
-  return record.password != null;
+  return password;
 }

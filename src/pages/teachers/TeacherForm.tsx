@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/select";
 import { listPrograms, listTrainings } from "@/lib/api";
 import { useT } from "@/lib/i18n";
-import { DEFAULT_TEACHER_PASSWORD } from "@/pages/users/userAccounts";
+import { generatePassword } from "@/pages/users/userAccounts";
 
 export interface Teacher {
   id: string;
@@ -55,8 +55,9 @@ export default function TeacherForm({
   const [company, setCompany] = useState(initialData?.company ?? "");
   const [location, setLocation] = useState(initialData?.location ?? "");
   const [education, setEducation] = useState(initialData?.education ?? "");
+  // New teachers get a fresh random login password, editable before saving.
   const [password, setPassword] = useState(
-    initialData?.password ?? DEFAULT_TEACHER_PASSWORD,
+    initialData?.password ?? generatePassword(),
   );
 
   const [programOptions, setProgramOptions] = useState<
@@ -117,7 +118,7 @@ export default function TeacherForm({
       ...(initialData
         ? {}
         : {
-            password: password.trim() || DEFAULT_TEACHER_PASSWORD,
+            password: password.trim() || generatePassword(),
           }),
     });
   };

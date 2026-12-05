@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/select";
 import { listPrograms, listTrainings } from "@/lib/api";
 import { useT } from "@/lib/i18n";
-import { DEFAULT_STUDENT_PASSWORD } from "@/pages/users/userAccounts";
+import { generatePassword } from "@/pages/users/userAccounts";
 import { EDUCATION_OPTIONS, ENGAGEMENT_OPTIONS } from "./studentOptions";
 
 export interface Student {
@@ -67,6 +67,9 @@ export default function StudentForm({ onSave, onCancel }: StudentFormProps) {
   const [education, setEducation] = useState("");
   const [age, setAge] = useState("");
   const [engagement, setEngagement] = useState("");
+  // A fresh random login password per student; the operator can edit it and
+  // must hand it over (it is never shown again after saving).
+  const [password, setPassword] = useState(() => generatePassword());
 
   const [programOptions, setProgramOptions] = useState<ProgramOption[]>([]);
   const [allTrainings, setAllTrainings] = useState<TrainingOption[]>([]);
@@ -113,8 +116,7 @@ export default function StudentForm({ onSave, onCancel }: StudentFormProps) {
       education: education || undefined,
       age: Number.isFinite(parsedAge) ? parsedAge : undefined,
       engagement: engagement || undefined,
-      // New students start with the default login password.
-      password: DEFAULT_STUDENT_PASSWORD,
+      password: password.trim() || generatePassword(),
     });
   };
 
@@ -253,6 +255,19 @@ export default function StudentForm({ onSave, onCancel }: StudentFormProps) {
             </SelectContent>
           </Select>
         </div>
+      </div>
+
+      <div className="space-y-2">
+        <Label htmlFor="password">{t("Password")}</Label>
+        <Input
+          id="password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+        />
+        <p className="text-xs text-muted-foreground">
+          {t("Students log in with their name or email and this password.")}
+        </p>
       </div>
 
       <div className="flex gap-2">

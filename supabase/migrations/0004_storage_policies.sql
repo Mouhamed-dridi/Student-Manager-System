@@ -49,26 +49,48 @@ values
 on conflict (id) do update set public = excluded.public;
 
 -- ------------------------------------------------- remove the permissive set --
-
+--
+-- Drop by CATALOGUE, not by guessed name. Two reasons:
+--   * the permissive policies were created by several patches (schema.sql,
+--     profile-picture-bucket-migration.sql, exam-attachment-migration.sql,
+--     center-settings-migration.sql, operators-auth-migration.sql) and by hand
+--     in the dashboard, so a fixed name list misses rows — and a leftover
+--     permissive INSERT policy ORs with the new ones and re-opens the bucket;
+--   * this file must be re-runnable, so its OWN policies (`<bucket> public read`,
+--     `<bucket> owner insert`, `<bucket> operator update`, …) have to go too.
+--
+-- A policy is considered ours when its name or its USING / WITH CHECK
+-- expression mentions one of the nine bucket ids. `auth.uid()`-style policies
+-- that name no bucket are left untouched, so unrelated buckets on the same
+-- project keep their own rules.
 do $$
 declare
+  r record;
   b text;
-  op text;
+  v_hit boolean;
 begin
-  foreach b in array array[
-    'cours', 'cours-covers', 'cours-PDF', 'cours-videos', 'event-covers',
-    'university-logo', 'Logo', 'exam', 'profilePictuer'
-  ]
+  for r in
+    select policyname, coalesce(qual, '') as qual, coalesce(with_check, '') as with_check
+      from pg_policies
+     where schemaname = 'storage' and tablename = 'objects'
   loop
-    foreach op in array array[
-      'read anon', 'read authenticated',
-      'insert anon', 'insert authenticated',
-      'update anon', 'update authenticated',
-      'delete anon', 'delete authenticated'
+    v_hit := false;
+
+    foreach b in array array[
+      'cours', 'cours-covers', 'cours-PDF', 'cours-videos', 'event-covers',
+      'university-logo', 'Logo', 'exam', 'profilePictuer'
     ]
     loop
-      execute format('drop policy if exists %I on storage.objects', b || ' ' || op);
+      if r.policyname ilike '%' || b || '%'
+         or r.qual ilike '%' || b || '%'
+         or r.with_check ilike '%' || b || '%' then
+        v_hit := true;
+      end if;
     end loop;
+
+    if v_hit then
+      execute format('drop policy if exists %I on storage.objects', r.policyname);
+    end if;
   end loop;
 end $$;
 

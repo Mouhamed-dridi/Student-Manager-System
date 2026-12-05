@@ -12,6 +12,27 @@ dist
 dist-ssr
 *.local
 
+# Local environment files. `.env.example` is the tracked template; everything
+# else (.env, .env.local, .env.*.local) holds project keys and must stay local.
+.env
+.env.*
+!.env.example
+
+# Throwaway debug scripts and scratch output (Chrome DevTools Protocol probes).
+.tmp-*
+tmp/
+*.tmp
+
+# Credentials, keys and database dumps. Never commit these.
+*.pem
+*.key
+*.p12
+*.pfx
+*.dump
+*.sql.gz
+passwordBD
+superbase/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

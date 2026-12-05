@@ -17,7 +17,7 @@ import {
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
 import { useNestedView } from "@/hooks/viewHistory";
 import TeacherProfilePage from "@/components/TeacherProfilePage";
-import { DEFAULT_TEACHER_PASSWORD } from "@/pages/users/userAccounts";
+import { generatePassword } from "@/pages/users/userAccounts";
 import TeacherForm, { type Teacher } from "./TeacherForm";
 import { parseTeacherFile, type ImportResult } from "./importTeachers";
 import { exportTeachers } from "./exportTeachers";
@@ -159,10 +159,12 @@ export default function TeachersPage() {
 
   const handleConfirmImport = async () => {
     if (!pendingImport) return;
-    // Imported teachers start with the default login password.
+    // The batch gets one fresh temporary password, shown in the summary below
+    // so the operator can hand it out.
+    const batchPassword = generatePassword();
     const imported = pendingImport.rows
       .filter((r) => !r.duplicate)
-      .map((r) => ({ ...r.teacher, password: DEFAULT_TEACHER_PASSWORD }));
+      .map((r) => ({ ...r.teacher, password: batchPassword }));
     const duplicates = pendingImport.rows.filter((r) => r.duplicate).length;
     const missing = pendingImport.missingData;
 
@@ -188,6 +190,11 @@ export default function TeachersPage() {
             ? t("skipped 1 row with missing data")
             : t("skipped {count} rows with missing data", { count: missing }),
         );
+      summary.push(
+        t("Temporary login password: {password}", {
+          password: batchPassword,
+        }),
+      );
       setImportSummary(summary.join(", ") + ".");
     } catch (err) {
       setError(errorMessage(err));

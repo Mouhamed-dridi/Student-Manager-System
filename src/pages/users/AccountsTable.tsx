@@ -1,5 +1,4 @@
-import { useState } from "react";
-import { Eye, EyeOff, Trash2 } from "lucide-react";
+import { Trash2 } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -24,18 +23,22 @@ import {
 export interface AccountsTableRow {
   id: string;
   fullName: string;
-  program?: string;
-  password?: string;
+  email?: string;
+  /** Program, specialty or operator role — shown under `detailHeader`. */
+  detail?: string;
   blocked?: boolean;
 }
 
 interface AccountsTableProps {
   rows: AccountsTableRow[];
   emptyRowMessage: string;
-  classHeader?: string;
+  detailHeader?: string;
   onToggleBlock: (id: string) => void;
-  onResetRequest: (row: AccountsTableRow) => void;
+  /** Omitted for operators, who reset their password by email instead. */
+  onResetRequest?: (row: AccountsTableRow) => void;
   onDelete: (id: string) => void;
+  /** Extra sentence in the delete confirmation (e.g. the auth-user caveat). */
+  deleteNote?: string;
 }
 
 function statusBadge(blocked?: boolean) {
@@ -56,21 +59,20 @@ function statusBadge(blocked?: boolean) {
 export default function AccountsTable({
   rows,
   emptyRowMessage,
-  classHeader = "Program",
+  detailHeader = "Program",
   onToggleBlock,
   onResetRequest,
   onDelete,
+  deleteNote,
 }: AccountsTableProps) {
-  const [revealedId, setRevealedId] = useState<string | null>(null);
-
   return (
     <div className="overflow-hidden rounded-lg ring-1 ring-foreground/10">
       <Table>
         <TableHeader>
           <TableRow>
             <TableHead>Full Name</TableHead>
-            <TableHead>{classHeader}</TableHead>
-            <TableHead>Password</TableHead>
+            <TableHead>Email</TableHead>
+            <TableHead>{detailHeader}</TableHead>
             <TableHead>Status</TableHead>
             <TableHead className="text-right">Actions</TableHead>
           </TableRow>
@@ -89,32 +91,10 @@ export default function AccountsTable({
             rows.map((row) => (
               <TableRow key={row.id}>
                 <TableCell className="font-medium">{row.fullName}</TableCell>
-                <TableCell>{row.program || "—"}</TableCell>
-                <TableCell>
-                  <span className="flex items-center gap-2">
-                    <span className="font-mono text-xs">
-                      {revealedId === row.id ? row.password : "••••••••"}
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={
-                        revealedId === row.id
-                          ? "Hide password"
-                          : "Show password"
-                      }
-                      onClick={() =>
-                        setRevealedId(revealedId === row.id ? null : row.id)
-                      }
-                    >
-                      {revealedId === row.id ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                  </span>
+                <TableCell className="text-muted-foreground">
+                  {row.email || "—"}
                 </TableCell>
+                <TableCell>{row.detail || "—"}</TableCell>
                 <TableCell>{statusBadge(row.blocked)}</TableCell>
                 <TableCell>
                   <span className="flex items-center justify-end gap-2">
@@ -125,13 +105,15 @@ export default function AccountsTable({
                     >
                       {row.blocked ? "Unblock" : "Block"}
                     </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => onResetRequest(row)}
-                    >
-                      Reset Password
-                    </Button>
+                    {onResetRequest && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onResetRequest(row)}
+                      >
+                        Reset Password
+                      </Button>
+                    )}
                     <AlertDialog>
                       <AlertDialogTrigger
                         render={
@@ -145,9 +127,10 @@ export default function AccountsTable({
                         <AlertDialogHeader>
                           <AlertDialogTitle>Delete account?</AlertDialogTitle>
                           <AlertDialogDescription>
-                            This removes {row.fullName}'s login access
-                            (password and status). The underlying record stays
-                            and can be given a new account later.
+                            This removes {row.fullName}'s login access. The
+                            underlying record stays and can be given a new
+                            account later.
+                            {deleteNote ? ` ${deleteNote}` : ""}
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>

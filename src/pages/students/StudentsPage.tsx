@@ -18,7 +18,7 @@ import {
 import { useRefetchOnFocus } from "@/hooks/useRefetchOnFocus";
 import { useNestedView } from "@/hooks/viewHistory";
 import StudentProfilePage from "@/components/StudentProfilePage";
-import { DEFAULT_STUDENT_PASSWORD } from "@/pages/users/userAccounts";
+import { generatePassword } from "@/pages/users/userAccounts";
 import StudentForm, { type Student } from "./StudentForm";
 import { parseStudentFile, type ImportResult } from "./importStudents";
 import { exportStudents } from "./exportStudents";
@@ -143,12 +143,13 @@ export default function StudentsPage() {
   const handleConfirmImport = async () => {
     if (!pendingImport) return;
     const { students: imported, skipped: invalid } = pendingImport;
-    // Imported students start with the default login password; the import
-    // writer only touches profile fields on existing records, so updates
-    // never overwrite existing passwords.
+    // The batch gets one fresh temporary password, shown in the summary below
+    // so the operator can hand it out. The import writer only touches profile
+    // fields on existing records, so updates never overwrite a real password.
+    const batchPassword = generatePassword();
     const withLogins = imported.map((s) => ({
       ...s,
-      password: DEFAULT_STUDENT_PASSWORD,
+      password: batchPassword,
     }));
     try {
       setError(null);
@@ -185,6 +186,11 @@ export default function StudentsPage() {
               }),
         );
       }
+      parts.push(
+        t("Temporary login password: {password}", {
+          password: batchPassword,
+        }),
+      );
       setImportSummary(parts.join(", ") + ".");
     } catch (err) {
       setError(errorMessage(err));

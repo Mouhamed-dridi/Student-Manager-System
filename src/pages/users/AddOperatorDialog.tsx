@@ -17,80 +17,100 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useT } from "@/lib/i18n";
-import type { AccountRole } from "./userAccounts";
-import { OPERATOR_ROLES, ROLE_LABEL_KEYS } from "./userAccounts";
-import PasswordFields from "./PasswordFields";
+
+export type OperatorRole = "admin" | "operator";
+
+export interface OperatorDraft {
+  fullName: string;
+  email: string;
+  role: OperatorRole;
+}
+
+const ROLE_ITEMS: { value: OperatorRole; label: string }[] = [
+  { value: "operator", label: "Operator" },
+  { value: "admin", label: "Admin" },
+];
 
 interface AddOperatorDialogProps {
+  onSubmit: (draft: OperatorDraft) => Promise<void>;
   onClose: () => void;
 }
 
 /**
- * Operator creation form. There is no operators/admins table in the database
- * yet, so the form collects everything it will need and leaves the save action
- * disabled until that table (and its API wiring) exists.
+ * Creates an operator row. The Supabase Auth user is provisioned by hand in
+ * Dashboard -> Authentication -> Users with the same email; `current_actor()`
+ * links it on first sign-in, so no service-role key ever reaches the browser.
  */
-export default function AddOperatorDialog({ onClose }: AddOperatorDialogProps) {
-  const t = useT();
+export default function AddOperatorDialog({
+  onSubmit,
+  onClose,
+}: AddOperatorDialogProps) {
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState<AccountRole>("operator");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
+  const [role, setRole] = useState<OperatorRole>("operator");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  const items = OPERATOR_ROLES.map((option) => ({
-    value: option,
-    label: t(ROLE_LABEL_KEYS[option]),
-  }));
+  const handleCreate = async () => {
+    if (!fullName.trim() || !email.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onSubmit({ fullName, email, role });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t("Add Operator")}</DialogTitle>
+          <DialogTitle>Add operator</DialogTitle>
           <DialogDescription>
-            {t("Create an administrator or operator account.")}
+            Record the operator here, then create their sign-in in Supabase
+            Dashboard → Authentication → Users with this exact email. They can
+            sign in as soon as the account exists.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="operator-name">{t("Full Name")}</Label>
-              <Input
-                id="operator-name"
-                value={fullName}
-                onChange={(event) => setFullName(event.target.value)}
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="operator-email">{t("Email / Username")}</Label>
-              <Input
-                id="operator-email"
-                type="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                autoComplete="off"
-              />
-            </div>
-          </div>
-
+        <div className="space-y-3">
           <div className="space-y-2">
-            <Label htmlFor="operator-role">{t("Role")}</Label>
+            <Label htmlFor="operator-name">Full name</Label>
+            <Input
+              id="operator-name"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              required
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="operator-email">Email</Label>
+            <Input
+              id="operator-email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </div>
+          <div className="space-y-2">
+            <Label>Role</Label>
             <Select
               value={role}
               onValueChange={(value) =>
-                setRole((value as AccountRole | null) ?? "operator")
+                setRole(value === "admin" ? "admin" : "operator")
               }
-              items={items}
+              items={ROLE_ITEMS}
             >
-              <SelectTrigger id="operator-role" className="w-full">
-                <SelectValue />
+              <SelectTrigger className="w-full">
+                <SelectValue placeholder="Select a role" />
               </SelectTrigger>
               <SelectContent>
-                {items.map((item) => (
+                {ROLE_ITEMS.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
                     {item.label}
                   </SelectItem>
@@ -98,27 +118,16 @@ export default function AddOperatorDialog({ onClose }: AddOperatorDialogProps) {
               </SelectContent>
             </Select>
           </div>
-
-          <div className="space-y-2">
-            <Label>{t("Password")}</Label>
-            <PasswordFields
-              password={password}
-              confirmPassword={confirmPassword}
-              onPasswordChange={setPassword}
-              onConfirmChange={setConfirmPassword}
-            />
-          </div>
-
-          <p className="rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-400">
-            {t("Operator accounts are not stored yet. This form is ready for database wiring.")}
-          </p>
+          {error && <p className="text-sm text-destructive">{error}</p>}
         </div>
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
-            {t("Cancel")}
+            Cancel
           </Button>
-          <Button disabled>{t("Add Operator")}</Button>
+          <Button onClick={handleCreate} disabled={busy}>
+            {busy ? "Saving…" : "Add operator"}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

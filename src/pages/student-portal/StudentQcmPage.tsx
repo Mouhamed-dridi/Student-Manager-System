@@ -5,10 +5,10 @@ import { Card, CardContent } from "@/components/ui/card";
 import { DataError, DataLoading } from "@/components/DataState";
 import {
   errorMessage,
+  getStudentQuizResult,
   listPublishedQuizzes,
   listStudentQuizResponses,
   listTeacherCourses,
-  scoreQuizAnswers,
   submitQuizResponse,
   subscribeToTable,
   type Quiz,
@@ -108,21 +108,27 @@ export default function StudentQcmPage() {
     if (student) void refresh(student);
   });
 
+  // The quiz list is sanitised in auth mode (no answer key); the review needs
+  // it, and the server only returns it once a response exists.
+  const openResults = useCallback(async (quiz: Quiz, response: QuizResponse) => {
+    const keyed = await getStudentQuizResult(quiz.id).catch(() => null);
+    setViewing({ quiz: keyed ?? quiz, response });
+  }, []);
+
   const handleSubmit = async (quiz: Quiz, answers: AnswerMap) => {
     if (!student) return;
     setSaving(true);
     setSubmitError(null);
     try {
-      const score = scoreQuizAnswers(quiz.questions, answers);
       const saved = await submitQuizResponse({
         quizId: quiz.id,
         studentId: student.id,
         answers,
-        score,
+        questions: quiz.questions,
       });
       setResponses((prev) => ({ ...prev, [quiz.id]: saved }));
       setTaking(null);
-      setViewing({ quiz, response: saved });
+      await openResults(quiz, saved);
     } catch (err) {
       setSubmitError(errorMessage(err));
     } finally {
@@ -236,7 +242,7 @@ export default function StudentQcmPage() {
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => setViewing({ quiz, response })}
+                      onClick={() => void openResults(quiz, response)}
                     >
                       View results
                     </Button>

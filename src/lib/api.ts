@@ -1,4 +1,9 @@
 import { supabase } from "@/lib/supabase";
+import {
+  isAuthMode,
+  isMissingSchemaError,
+  MISSING_AUTH_SCHEMA_MESSAGE,
+} from "@/lib/auth";
 import { getRole } from "@/lib/session";
 import { INVALID_LICENSE_KEY_MESSAGE } from "@/lib/license";
 import { setTheme } from "@/lib/theme";
@@ -426,20 +431,47 @@ async function studentToRow(student: Student) {
   };
 }
 
-const STUDENT_SELECT = "*, programs(code), trainings(name, program_id)";
+// Explicit column list: `select *` would ship the plaintext password (and the
+// optional auth_user_id) to every browser. Only the columns the app renders are
+// requested, and the two optional trash columns are appended after probing.
+const STUDENT_COLUMNS = [
+  "id",
+  "full_name",
+  "program_id",
+  "training_id",
+  "phone",
+  "email",
+  "location",
+  "education",
+  "age",
+  "engagement",
+  "facebook",
+  "instagram",
+  "whatsapp",
+  "github",
+  "linkedin",
+  "blocked",
+];
+
+function studentSelect(capabilities: TrashCapabilities): string {
+  const columns = [...STUDENT_COLUMNS];
+  if (capabilities.students) columns.push("is_deleted", "deleted_at");
+  return `${columns.join(",")}, programs(code), trainings(name, program_id)`;
+}
 
 export async function listStudents(): Promise<Student[]> {
   const capabilities = await generalTrashCapabilities();
+  const select = studentSelect(capabilities);
   const { data, error } = capabilities.students
     ? await withTimeout(
         supabase
           .from("students")
-          .select(STUDENT_SELECT)
+          .select(select)
           .or("is_deleted.is.false,is_deleted.is.null"),
       )
-    : await withTimeout(supabase.from("students").select(STUDENT_SELECT));
+    : await withTimeout(supabase.from("students").select(select));
   if (error) throw new Error(error.message);
-  let students = (data ?? []).map((row) => studentFromRow(row as StudentRow));
+  let students = (data ?? []).map((row) => studentFromRow(row as unknown as StudentRow));
   if (!capabilities.students) {
     students = students.filter(
       (s) => !localGeneralTrashDeletedAt.has(generalTrashKey("students", s.id)),
@@ -460,14 +492,14 @@ export async function listStudentsForTraining(
   const capabilities = await generalTrashCapabilities();
   let builder = supabase
     .from("students")
-    .select(STUDENT_SELECT)
+    .select(studentSelect(capabilities))
     .eq("training_id", trainingId);
   if (capabilities.students) {
     builder = builder.or("is_deleted.is.false,is_deleted.is.null");
   }
   const { data, error } = await withTimeout(builder);
   if (error) throw new Error(error.message);
-  const students = (data ?? []).map((row) => studentFromRow(row as StudentRow));
+  const students = (data ?? []).map((row) => studentFromRow(row as unknown as StudentRow));
   return capabilities.students
     ? students
     : students.filter(
@@ -519,12 +551,17 @@ export async function countStudentsForTrainings(
 }
 
 export async function getStudentById(id: string): Promise<Student | null> {
+  const capabilities = await generalTrashCapabilities();
   const { data, error } = await withTimeout(
-    supabase.from("students").select(STUDENT_SELECT).eq("id", id).maybeSingle(),
+    supabase
+      .from("students")
+      .select(studentSelect(capabilities))
+      .eq("id", id)
+      .maybeSingle(),
   );
   if (error) throw new Error(error.message);
   if (!data) return null;
-  const row = data as StudentRow;
+  const row = data as unknown as StudentRow;
   if (row.is_deleted === true) return null;
   return studentFromRow(row);
 }
@@ -532,11 +569,16 @@ export async function getStudentById(id: string): Promise<Student | null> {
 /** Inserts a student; login fields are included when present. */
 export async function insertStudent(student: Student): Promise<Student> {
   const row = await studentToRow(student);
+  const capabilities = await generalTrashCapabilities();
   const { data, error } = await withTimeout(
-    supabase.from("students").insert(row).select(STUDENT_SELECT).single(),
+    supabase
+      .from("students")
+      .insert(row)
+      .select(studentSelect(capabilities))
+      .single(),
   );
   if (error) throw new Error(error.message);
-  return studentFromRow(data as StudentRow);
+  return studentFromRow(data as unknown as StudentRow);
 }
 
 /** Bulk insert used by the Excel import flow. */
@@ -631,6 +673,10 @@ export async function importStudentRecords(
 /**
  * Updates only the profile fields the Add/Edit form owns. Login data
  * (password/blocked) is intentionally left untouched on edits.
+ *
+ * `preserveClass` skips `program_id`/`training_id`: the student portal's
+ * Settings page edits the profile but must not touch class assignment, and the
+ * `guard_people_update` trigger in 0003 rejects that column from a non-operator.
  */
 export async function updateStudentProfile(
   id: string,
@@ -652,18 +698,22 @@ export async function updateStudentProfile(
     | "linkedin"
     | "blocked"
   >,
+  options: { preserveClass?: boolean } = {},
 ): Promise<void> {
-  const { programId, trainingId } = await resolveProgramTrainingIds(
-    profile.program,
-    profile.training,
-  );
+  const classColumns = options.preserveClass
+    ? {}
+    : await resolveProgramTrainingIds(profile.program, profile.training).then(
+        ({ programId, trainingId }) => ({
+          program_id: programId || null,
+          training_id: trainingId || null,
+        }),
+      );
   const { error } = await withTimeout(
     supabase
       .from("students")
       .update({
         full_name: profile.fullName,
-        program_id: programId || null,
-        training_id: trainingId || null,
+        ...classColumns,
         phone: profile.phone,
         email: profile.email,
         location: profile.location ?? null,
@@ -733,36 +783,84 @@ export async function restoreStudents(ids: string[]): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
-// Lightweight shape used by User Management: only the columns it needs,
-// selected explicitly so the password column is never lost to join syntax.
+// Lightweight shape used by User Management: only the columns it needs, and
+// never the plaintext password. `hasAccount` is a boolean derived on the server
+// by `list_accounts()` (see supabase/operators-auth-migration.sql).
 export interface AccountInfo {
   id: string;
   fullName: string;
   email: string;
-  password?: string;
+  /** True when a login exists (legacy password or linked auth user). */
+  hasAccount: boolean;
   blocked?: boolean;
   program: string;
   training: string;
   specialty?: string;
 }
 
+interface AccountDirectoryRow {
+  id: string;
+  full_name: string | null;
+  email: string | null;
+  blocked: boolean | null;
+  has_account: boolean | null;
+  program: string | null;
+  training: string | null;
+  specialty: string | null;
+}
+
+// `null` = not tried yet, `false` = the function is missing (fall back to a
+// password-free table select). Probed by calling it once per session.
+let accountDirectoryAvailable: boolean | null = null;
+
+async function fetchAccountDirectory(
+  kind: AccountKind,
+): Promise<AccountInfo[] | null> {
+  if (accountDirectoryAvailable === false) return null;
+  const { data, error } = await withTimeout(
+    supabase.rpc("list_accounts", { p_kind: kind }),
+    PROBE_TIMEOUT_MS,
+  );
+  if (error) {
+    accountDirectoryAvailable = false;
+    return null;
+  }
+  accountDirectoryAvailable = true;
+  return ((data ?? []) as AccountDirectoryRow[]).map((row) => ({
+    id: row.id,
+    fullName: row.full_name ?? "",
+    email: row.email ?? "",
+    hasAccount: row.has_account === true,
+    blocked: row.blocked === true,
+    program: (row.program ?? "") as Student["program"],
+    training: row.training ?? "",
+    specialty: row.specialty ?? "",
+  }));
+}
+
 export async function listStudentAccounts(): Promise<AccountInfo[]> {
+  const directory = await fetchAccountDirectory("students");
+  if (directory) return directory;
+
+  // Fallback for databases that have not run operators-auth-migration.sql:
+  // same rows, no password column, and no way to tell an account from a person
+  // row — so every row is shown (the page can still block/reset by id).
   const capabilities = await generalTrashCapabilities();
   const builder = capabilities.students
     ? supabase
         .from("students")
-        .select("id, full_name, email, password, blocked, programs(code), trainings(name)")
+        .select("id, full_name, email, blocked, programs(code), trainings(name)")
         .or("is_deleted.is.false,is_deleted.is.null")
     : supabase
         .from("students")
-        .select("id, full_name, email, password, blocked, programs(code), trainings(name)");
+        .select("id, full_name, email, blocked, programs(code), trainings(name)");
   const { data, error } = await withTimeout(builder);
   if (error) throw new Error(error.message);
   let accounts = (data ?? []).map((r: Record<string, unknown>) => ({
     id: r.id as string,
     fullName: (r.full_name as string) ?? "",
     email: (r.email as string | null) ?? "",
-    password: (r.password as string) ?? undefined,
+    hasAccount: true,
     blocked: r.blocked === true,
     program: ((r.programs as { code: string } | null)?.code ?? "") as Student["program"],
     training: (r.trainings as { name: string } | null)?.name ?? "",
@@ -834,20 +932,42 @@ async function teacherToRow(teacher: Teacher) {
   };
 }
 
-const TEACHER_SELECT = "*";
+// Explicit column list (see STUDENT_COLUMNS): never ships the password column.
+const TEACHER_COLUMNS = [
+  "id",
+  "full_name",
+  "specialty",
+  "phone",
+  "email",
+  "job_title",
+  "company",
+  "location",
+  "education",
+  "program",
+  "training",
+  "blocked",
+];
+
+async function teacherSelect(capabilities: TrashCapabilities): Promise<string> {
+  const columns = [...TEACHER_COLUMNS];
+  if (await hasTeacherAvatarColumn()) columns.push("avatar_url");
+  if (capabilities.teachers) columns.push("is_deleted", "deleted_at");
+  return columns.join(",");
+}
 
 export async function listTeachers(): Promise<Teacher[]> {
   const capabilities = await generalTrashCapabilities();
+  const select = await teacherSelect(capabilities);
   const { data, error } = capabilities.teachers
     ? await withTimeout(
         supabase
           .from("teachers")
-          .select(TEACHER_SELECT)
+          .select(select)
           .or("is_deleted.is.false,is_deleted.is.null"),
       )
-    : await withTimeout(supabase.from("teachers").select(TEACHER_SELECT));
+    : await withTimeout(supabase.from("teachers").select(select));
   if (error) throw new Error(error.message);
-  let teachers = (data ?? []).map((row) => teacherFromRow(row as TeacherRow));
+  let teachers = (data ?? []).map((row) => teacherFromRow(row as unknown as TeacherRow));
   if (!capabilities.teachers) {
     teachers = teachers.filter(
       (t) => !localGeneralTrashDeletedAt.has(generalTrashKey("teachers", t.id)),
@@ -857,23 +977,33 @@ export async function listTeachers(): Promise<Teacher[]> {
 }
 
 export async function getTeacherById(id: string): Promise<Teacher | null> {
+  const capabilities = await generalTrashCapabilities();
   const { data, error } = await withTimeout(
-    supabase.from("teachers").select(TEACHER_SELECT).eq("id", id).maybeSingle(),
+    supabase
+      .from("teachers")
+      .select(await teacherSelect(capabilities))
+      .eq("id", id)
+      .maybeSingle(),
   );
   if (error) throw new Error(error.message);
   if (!data) return null;
-  const row = data as TeacherRow;
+  const row = data as unknown as TeacherRow;
   if (row.is_deleted === true) return null;
   return teacherFromRow(row);
 }
 
 export async function insertTeacher(teacher: Teacher): Promise<Teacher> {
   const row = await teacherToRow(teacher);
+  const capabilities = await generalTrashCapabilities();
   const { data, error } = await withTimeout(
-    supabase.from("teachers").insert(row).select(TEACHER_SELECT).single(),
+    supabase
+      .from("teachers")
+      .insert(row)
+      .select(await teacherSelect(capabilities))
+      .single(),
   );
   if (error) throw new Error(error.message);
-  return teacherFromRow(data as TeacherRow);
+  return teacherFromRow(data as unknown as TeacherRow);
 }
 
 /** Bulk insert used by the Excel import flow. */
@@ -975,22 +1105,25 @@ export async function restoreTeachers(ids: string[]): Promise<void> {
 }
 
 export async function listTeacherAccounts(): Promise<AccountInfo[]> {
+  const directory = await fetchAccountDirectory("teachers");
+  if (directory) return directory;
+
   const capabilities = await generalTrashCapabilities();
   const builder = capabilities.teachers
     ? supabase
         .from("teachers")
-        .select("id, full_name, email, password, blocked, specialty")
+        .select("id, full_name, email, blocked, specialty")
         .or("is_deleted.is.false,is_deleted.is.null")
     : supabase
         .from("teachers")
-        .select("id, full_name, email, password, blocked, specialty");
+        .select("id, full_name, email, blocked, specialty");
   const { data, error } = await withTimeout(builder);
   if (error) throw new Error(error.message);
   let accounts = (data ?? []).map((r: Record<string, unknown>) => ({
     id: r.id as string,
     fullName: (r.full_name as string) ?? "",
     email: (r.email as string | null) ?? "",
-    password: (r.password as string) ?? undefined,
+    hasAccount: true,
     blocked: r.blocked === true,
     program: "",
     training: "",
@@ -1033,6 +1166,175 @@ export async function getBlocked(kind: AccountKind, id: string): Promise<boolean
   if (error) throw new Error(error.message);
   return (data as { blocked: boolean | null }).blocked === true;
 }
+
+// ------------------------------------------------------- legacy login (RPC)
+
+export interface LegacyLoginResult {
+  role: "teacher" | "student";
+  personId: string;
+  fullName: string;
+  blocked: boolean;
+  ambiguous: boolean;
+}
+
+/**
+ * Server-side password check for the legacy (cookie) login. Replaces the old
+ * `listTeachers()` + `listStudents()` download so passwords never reach the
+ * browser. Returns null when the identifier/password pair matches nothing.
+ */
+export async function legacyLogin(
+  identifier: string,
+  password: string,
+): Promise<LegacyLoginResult | null> {
+  const { data, error } = await withTimeout(
+    supabase.rpc("legacy_login", {
+      p_identifier: identifier,
+      p_password: password,
+    }),
+  );
+  if (error) {
+    if (isMissingSchemaError(error)) {
+      throw new Error(MISSING_AUTH_SCHEMA_MESSAGE);
+    }
+    throw new Error(error.message);
+  }
+  const row = (Array.isArray(data) ? data[0] : data) as
+    | {
+        role: "teacher" | "student";
+        person_id: string;
+        full_name: string | null;
+        blocked: boolean | null;
+        ambiguous: boolean | null;
+      }
+    | null
+    | undefined;
+  if (!row) return null;
+  return {
+    role: row.role,
+    personId: row.person_id,
+    fullName: row.full_name ?? "",
+    blocked: row.blocked === true,
+    ambiguous: row.ambiguous === true,
+  };
+}
+
+// -------------------------------------------------------------- operators
+
+export interface OperatorRecord {
+  id: string;
+  fullName: string;
+  email: string;
+  role: "admin" | "operator";
+  blocked: boolean;
+  authUserId?: string;
+  createdAt?: string;
+}
+
+interface OperatorRow {
+  id: string;
+  full_name: string;
+  email: string;
+  role: string;
+  blocked: boolean | null;
+  auth_user_id: string | null;
+  created_at?: string | null;
+}
+
+const OPERATOR_SELECT =
+  "id, full_name, email, role, blocked, auth_user_id, created_at";
+
+const OPERATORS_MISSING =
+  "The operators table is missing. Run supabase/operators-auth-migration.sql in the Supabase SQL Editor, then reload.";
+
+let operatorsTablePromise: Promise<boolean> | null = null;
+
+/** True when the live database has the `operators` table. */
+export async function hasOperatorsTable(): Promise<boolean> {
+  if (!operatorsTablePromise) {
+    operatorsTablePromise = withTimeout(
+      supabase.from("operators").select("id").limit(1),
+      PROBE_TIMEOUT_MS,
+    )
+      .then(({ error }) => !error)
+      .catch(() => false);
+  }
+  return operatorsTablePromise;
+}
+
+function operatorFromRow(row: OperatorRow): OperatorRecord {
+  return {
+    id: row.id,
+    fullName: row.full_name ?? "",
+    email: row.email ?? "",
+    role: row.role === "admin" ? "admin" : "operator",
+    blocked: row.blocked === true,
+    authUserId: row.auth_user_id ?? undefined,
+    createdAt: row.created_at ?? undefined,
+  };
+}
+
+/** Every operator, alphabetically. Empty before the migration runs. */
+export async function listOperators(): Promise<OperatorRecord[]> {
+  if (!(await hasOperatorsTable())) return [];
+  const { data, error } = await withTimeout(
+    supabase.from("operators").select(OPERATOR_SELECT).order("full_name"),
+  );
+  if (error) throw new Error(error.message);
+  return ((data ?? []) as unknown as OperatorRow[]).map(operatorFromRow);
+}
+
+export interface OperatorInput {
+  id?: string;
+  fullName: string;
+  email: string;
+  role: "admin" | "operator";
+}
+
+/**
+ * Inserts an operator, or updates the one named by `input.id`. The matching
+ * Supabase Auth user is created by hand (Dashboard -> Authentication -> Users);
+ * `current_actor()` links it by email on first sign-in.
+ */
+export async function saveOperator(input: OperatorInput): Promise<OperatorRecord> {
+  if (!(await hasOperatorsTable())) throw new Error(OPERATORS_MISSING);
+  const fields = {
+    full_name: input.fullName.trim(),
+    email: input.email.trim().toLowerCase(),
+    role: input.role,
+  };
+  const { data, error } = await withTimeout(
+    input.id
+      ? supabase
+          .from("operators")
+          .update(fields)
+          .eq("id", input.id)
+          .select(OPERATOR_SELECT)
+          .single()
+      : supabase.from("operators").insert(fields).select(OPERATOR_SELECT).single(),
+  );
+  if (error) throw new Error(error.message);
+  return operatorFromRow(data as unknown as OperatorRow);
+}
+
+export async function setOperatorBlocked(
+  id: string,
+  blocked: boolean,
+): Promise<void> {
+  if (!(await hasOperatorsTable())) throw new Error(OPERATORS_MISSING);
+  const { error } = await withTimeout(
+    supabase.from("operators").update({ blocked }).eq("id", id),
+  );
+  if (error) throw new Error(error.message);
+}
+
+export async function deleteOperator(id: string): Promise<void> {
+  if (!(await hasOperatorsTable())) throw new Error(OPERATORS_MISSING);
+  const { error } = await withTimeout(
+    supabase.from("operators").delete().eq("id", id),
+  );
+  if (error) throw new Error(error.message);
+}
+
 
 // ---------------------------------------------------------------- payments
 
@@ -1174,52 +1476,117 @@ export async function paymentsSupportsHistory(): Promise<boolean> {
 const localTrashDeletedAt = new Map<string, string>();
 const localEditHistory: PaymentHistoryItem[] = [];
 
+/**
+ * Columns `paymentFromRow()` reads. Explicit so a payment row never ships the
+ * `edit_history` jsonb (one entry per edit, and it only ever grows): only
+ * `listPaymentHistory()` selects that column, and it does so by itself.
+ * The trash and plan-detail columns are appended only when the runtime probe
+ * found them, so an older table is never asked for a missing column.
+ */
+const PAYMENT_COLUMNS = [
+  "id",
+  "student_id",
+  "amount",
+  "plan_type",
+  "payment_date",
+  "status",
+  "created_at",
+];
+
+function paymentSelect(caps: PaymentsCapabilities): string {
+  const columns = [...PAYMENT_COLUMNS];
+  if (caps.supportsTrash) columns.push("is_deleted", "deleted_at");
+  if (caps.supportsPlanDetails) {
+    columns.push("payment_method", "semester", "payment_month", "student_program");
+  }
+  return columns.join(",");
+}
+
+/**
+ * A select list assembled at runtime cannot be narrowed by the generated
+ * PostgREST types (they only understand string literals), so the payload is
+ * cast to the mapper's row shape once, here.
+ */
+function paymentRowsFrom(data: unknown): PaymentRow[] {
+  return (data ?? []) as PaymentRow[];
+}
+
 /** Active payments only, newest first. */
 export async function listPayments(): Promise<Payment[]> {
   const caps = await detectPaymentsCapabilities();
+  const select = paymentSelect(caps);
   const { data, error } = caps.supportsTrash
     ? await withTimeout(
         supabase
           .from("payments")
-          .select("*")
+          .select(select)
           .or("is_deleted.is.false,is_deleted.is.null")
           .order("created_at", { ascending: false }),
       )
     : await withTimeout(
         supabase
           .from("payments")
-          .select("*")
+          .select(select)
           .order("created_at", { ascending: false }),
       );
   if (error) throw new Error(error.message);
-  const rows = (data ?? []).map((row) => paymentFromRow(row as PaymentRow));
+  const rows = paymentRowsFrom(data).map(paymentFromRow);
   if (!caps.supportsTrash) {
     return rows.filter((p) => !localTrashDeletedAt.has(p.id));
   }
   return rows;
 }
 
+/**
+ * One student's active payments, newest first, filtered in the database.
+ *
+ * The student portal and the student dashboard only ever show their own rows,
+ * so they must not download every payment of the center and filter client-side.
+ */
+export async function listPaymentsForStudent(
+  studentId: string,
+): Promise<Payment[]> {
+  if (!studentId) return [];
+  const caps = await detectPaymentsCapabilities();
+  let builder = supabase
+    .from("payments")
+    .select(paymentSelect(caps))
+    .eq("student_id", studentId);
+  if (caps.supportsTrash) {
+    builder = builder.or("is_deleted.is.false,is_deleted.is.null");
+  }
+  const { data, error } = await withTimeout(
+    builder.order("created_at", { ascending: false }),
+  );
+  if (error) throw new Error(error.message);
+  const rows = paymentRowsFrom(data).map(paymentFromRow);
+  return caps.supportsTrash
+    ? rows
+    : rows.filter((p) => !localTrashDeletedAt.has(p.id));
+}
+
 /** Payments in the Pay > Trash view, newest trash first. */
 export async function listDeletedPayments(): Promise<Payment[]> {
   const caps = await detectPaymentsCapabilities();
+  const select = paymentSelect(caps);
   if (caps.supportsTrash) {
     const { data, error } = await withTimeout(
       supabase
         .from("payments")
-        .select("*")
+        .select(select)
         .eq("is_deleted", true)
         .order("deleted_at", { ascending: false }),
     );
     if (error) throw new Error(error.message);
-    return (data ?? []).map((row) => paymentFromRow(row as PaymentRow));
+    return paymentRowsFrom(data).map(paymentFromRow);
   }
   if (localTrashDeletedAt.size === 0) return [];
   const { data, error } = await withTimeout(
-    supabase.from("payments").select("*"),
+    supabase.from("payments").select(select),
   );
   if (error) throw new Error(error.message);
-  return (data ?? [])
-    .map((row) => paymentFromRow(row as PaymentRow))
+  return paymentRowsFrom(data)
+    .map(paymentFromRow)
     .filter((p) => localTrashDeletedAt.has(p.id))
     .map((p) => ({
       ...p,
@@ -1638,14 +2005,14 @@ export async function listGeneralTrash(): Promise<{
     const { data, error } = await withTimeout(
       supabase
         .from("students")
-        .select(STUDENT_SELECT)
+        .select(studentSelect(capabilities))
         .eq("is_deleted", true)
         .order("deleted_at", { ascending: false }),
     );
     if (error) throw new Error(error.message);
     for (const row of data ?? []) {
-      const s = studentFromRow(row as StudentRow);
-      const raw = row as StudentRow;
+      const s = studentFromRow(row as unknown as StudentRow);
+      const raw = row as unknown as StudentRow;
       items.push({
         table: "students",
         id: s.id,
@@ -1674,14 +2041,14 @@ export async function listGeneralTrash(): Promise<{
     const { data, error } = await withTimeout(
       supabase
         .from("teachers")
-        .select(TEACHER_SELECT)
+        .select(await teacherSelect(capabilities))
         .eq("is_deleted", true)
         .order("deleted_at", { ascending: false }),
     );
     if (error) throw new Error(error.message);
     for (const row of data ?? []) {
-      const t = teacherFromRow(row as TeacherRow);
-      const raw = row as TeacherRow;
+      const t = teacherFromRow(row as unknown as TeacherRow);
+      const raw = row as unknown as TeacherRow;
       items.push({
         table: "teachers",
         id: t.id,
@@ -4445,8 +4812,13 @@ function gradeFromRow(row: GradeRow): GradeRecord {
   };
 }
 
+/** Exactly what `gradeFromRow()` reads; `created_at` is never used. */
+const GRADE_COLUMNS = "id,exam_id,student_id,score";
+
 export async function listGrades(): Promise<GradeRecord[]> {
-  return (await rows<GradeRow>("grades")).map(gradeFromRow);
+  return (
+    await rows<GradeRow>("grades", undefined, GRADE_COLUMNS)
+  ).map(gradeFromRow);
 }
 
 /**
@@ -4458,7 +4830,11 @@ export async function listGradesForExam(
 ): Promise<GradeRecord[]> {
   if (!examId) return [];
   return (
-    await rows<GradeRow>("grades", { eq: { exam_id: examId } })
+    await rows<GradeRow>(
+      "grades",
+      { eq: { exam_id: examId } },
+      GRADE_COLUMNS,
+    )
   ).map(gradeFromRow);
 }
 
@@ -4468,7 +4844,11 @@ export async function listStudentGrades(
 ): Promise<GradeRecord[]> {
   if (!studentId) return [];
   return (
-    await rows<GradeRow>("grades", { eq: { student_id: studentId } })
+    await rows<GradeRow>(
+      "grades",
+      { eq: { student_id: studentId } },
+      GRADE_COLUMNS,
+    )
   ).map(gradeFromRow);
 }
 
@@ -4983,13 +5363,16 @@ async function hasEventAttendeesColumn(): Promise<boolean> {
 /**
  * Adds or removes one attendee id and returns the resulting list.
  *
- * Read-modify-write on the uuid[] column: this app has no RPC/transaction
- * anywhere, so two people joining the same event in the same instant can race
- * and one write is lost. Accepted for an RSVP list at this scale — the fix
- * would be a `join_event` SQL function, which is out of scope here.
+ * In auth mode this calls the `set_event_attendance()` RPC: 0003 makes
+ * `events` operator-write-only, so a teacher's RSVP has to run inside the
+ * SECURITY DEFINER function (which also removes the read-modify-write race).
  *
- * Idempotent: joining twice does not duplicate the id, and leaving an event you
- * never joined is a no-op rather than an error.
+ * The legacy cookie mode has no database identity, so it keeps the old
+ * read-modify-write on the `attendees` uuid[] column. Two people joining in the
+ * same instant can race there; that path disappears with the legacy login.
+ *
+ * Idempotent in both modes: joining twice does not duplicate the id, and
+ * leaving an event you never joined is a no-op rather than an error.
  */
 export async function setEventAttendance(
   eventId: string,
@@ -4998,6 +5381,18 @@ export async function setEventAttendance(
 ): Promise<string[]> {
   if (!(await hasEventsTable())) throw new Error(EVENTS_MISSING);
   if (!(await hasEventAttendeesColumn())) throw new Error(EVENTS_ATTENDEES_MISSING);
+
+  if (isAuthMode) {
+    const { data, error } = await withTimeout(
+      supabase.rpc("set_event_attendance", {
+        p_event_id: eventId,
+        p_joined: joined,
+      }),
+    );
+    if (error) throw new Error(error.message);
+    return toStringArray(data as string[] | null);
+  }
+
   if (!personId) throw new Error("No person is signed in.");
 
   const { data, error } = await withTimeout(
@@ -6747,17 +7142,29 @@ export async function countQuizResponses(
 }
 
 /**
- * Quizzes a student can take: non-deleted, published, whose target course is
- * one of the student's class courses — plus any quiz with no target class
- * (`courseId === ""`), so a quiz the teacher left unassigned is not invisible.
+ * Quizzes a student can take.
  *
- * The class match is done client-side: PostgREST `.in` does not match the NULL
- * `course_id` of an unassigned quiz, and `.or()` over an id list is fragile.
+ * In auth mode this calls `student_quizzes()`: 0003 denies students SELECT on
+ * `quizzes` because the row carries the `correctIndex` answer key, and the RPC
+ * returns a sanitised copy (`correctIndex` = -1) scoped to the caller's class.
+ *
+ * The legacy cookie mode still reads the table directly, filtered client-side:
+ * PostgREST `.in` does not match the NULL `course_id` of an unassigned quiz, and
+ * `.or()` over an id list is fragile.
  */
 export async function listPublishedQuizzes(
   courseIds: string[],
 ): Promise<Quiz[]> {
   await assertQuizzesReady();
+
+  if (isAuthMode) {
+    const { data, error } = await withTimeout(
+      supabase.rpc("student_quizzes"),
+    );
+    if (error) throw new Error(error.message);
+    return ((data ?? []) as QuizRow[]).map(quizFromRow);
+  }
+
   const { data, error } = await withTimeout(
     supabase
       .from("quizzes")
@@ -6791,16 +7198,40 @@ export async function listStudentQuizResponses(
 }
 
 /**
- * Saves a student's submission. The unique (quiz_id, student_id) index makes a
- * re-submission an upsert, though the student UI locks after the first attempt.
+ * Saves a student's submission.
+ *
+ * In auth mode the score is computed by `submit_quiz_response()` in Postgres
+ * from the stored answer key: the client sends only `{questionId: index}`, and
+ * `quiz_responses` has no student INSERT/UPDATE policy at all. A quiz can only
+ * be submitted once (the RPC raises `23505` on a repeat).
+ *
+ * The legacy cookie mode keeps the old client-side scoring + upsert, because
+ * that deployment has no database identity to scope the RPC to.
  */
 export async function submitQuizResponse(input: {
   quizId: string;
   studentId: string;
   answers: Record<string, number>;
-  score: number;
+  /** Legacy mode only: the questions, used to score the submission. */
+  questions?: QuizQuestion[];
 }): Promise<QuizResponse> {
   await assertQuizzesReady();
+
+  if (isAuthMode) {
+    const { data, error } = await withTimeout(
+      supabase.rpc("submit_quiz_response", {
+        p_quiz_id: input.quizId,
+        p_answers: input.answers,
+      }),
+    );
+    if (error) throw new Error(error.message);
+    const rows = (data ?? []) as QuizResponseRow[];
+    const row = Array.isArray(rows) ? rows[0] : (data as QuizResponseRow | null);
+    if (!row) throw new Error("The quiz submission was not saved.");
+    return quizResponseFromRow(row);
+  }
+
+  const score = scoreQuizAnswers(input.questions ?? [], input.answers);
   const { data, error } = await withTimeout(
     supabase
       .from("quiz_responses")
@@ -6809,7 +7240,7 @@ export async function submitQuizResponse(input: {
           quiz_id: input.quizId,
           student_id: input.studentId,
           answers: input.answers,
-          score: input.score,
+          score,
         },
         { onConflict: "quiz_id,student_id" },
       )
@@ -6821,7 +7252,7 @@ export async function submitQuizResponse(input: {
 }
 
 /** Number of correct answers; a missing or invalid answer counts as wrong. */
-export function scoreQuizAnswers(
+function scoreQuizAnswers(
   questions: QuizQuestion[],
   answers: Record<string, number>,
 ): number {
@@ -6830,6 +7261,40 @@ export function scoreQuizAnswers(
       answers[question.id] === question.correctIndex ? sum + 1 : sum,
     0,
   );
+}
+
+/**
+ * The answered quiz WITH its answer key, for the post-submission review.
+ *
+ * `student_quizzes()` strips `correctIndex` so a student cannot read the key
+ * while taking the quiz; `student_quiz_result()` only returns it once a
+ * response for that quiz already exists. Legacy mode already has the key in the
+ * sanitised-nothing row it read directly, so this returns null there and the
+ * caller keeps the quiz it already holds.
+ */
+export async function getStudentQuizResult(
+  quizId: string,
+): Promise<Quiz | null> {
+  if (!isAuthMode) return null;
+  await assertQuizzesReady();
+
+  const { data, error } = await withTimeout(
+    supabase.rpc("student_quiz_result", { p_quiz_id: quizId }),
+  );
+  if (error) throw new Error(error.message);
+  const rows = (data ?? []) as {
+    id: string;
+    teacher_id: string | null;
+    title: string | null;
+    description: string | null;
+    course_id: string | null;
+    questions: unknown;
+    created_at: string | null;
+    updated_at: string | null;
+  }[];
+  const row = Array.isArray(rows) ? rows[0] : null;
+  if (!row) return null;
+  return quizFromRow({ ...row, is_published: true } as QuizRow);
 }
 
 // -------------------------------------------------------------- realtime
@@ -7117,10 +7582,24 @@ export type BackupTableName =
  * Raw rows for the admin Backup & Export page. Deliberately unfiltered: a
  * backup must include soft-deleted rows too, and a bare `select *` is safe
  * against schema drift because no unknown column is ever referenced.
+ *
+ * `students`/`teachers` are the exception in auth mode: 0005 revokes SELECT on
+ * the legacy `password` column, so `select *` would fail with 42501.
+ * `backup_people()` returns the same rows as JSON with `password` removed, and
+ * is operator-only. In legacy mode the plain select (password included) is
+ * still what a restore needs.
  */
 export async function listBackupRows(
   table: BackupTableName,
 ): Promise<Record<string, unknown>[]> {
+  if (isAuthMode && (table === "students" || table === "teachers")) {
+    const { data, error } = await withTimeout(
+      supabase.rpc("backup_people", { p_kind: table }),
+    );
+    if (error) throw new Error(error.message);
+    return (data ?? []) as Record<string, unknown>[];
+  }
+
   // center_settings is a single pinned row: back it up as exactly that row.
   const query =
     table === "center_settings"
@@ -7129,6 +7608,32 @@ export async function listBackupRows(
   const { data, error } = await withTimeout(query);
   if (error) throw new Error(error.message);
   return (data ?? []) as Record<string, unknown>[];
+}
+
+/**
+ * Columns the client may never write, even inside a restore. The license stamp
+ * is server-issued: 0005 revokes UPDATE on these columns and
+ * `activate_license_key()` computes the expiry, so a restore silently drops
+ * them instead of failing the whole center_settings row.
+ */
+const RESTORE_READ_ONLY_COLUMNS: Partial<Record<BackupTableName, string[]>> = {
+  center_settings: [
+    "license_key",
+    "license_plan",
+    "license_status",
+    "license_expires_at",
+  ],
+};
+
+function stripRestoreReadOnlyColumns(
+  table: BackupTableName,
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  const columns = RESTORE_READ_ONLY_COLUMNS[table];
+  if (!columns) return row;
+  const next = { ...row };
+  for (const column of columns) delete next[column];
+  return next;
 }
 
 /** Exact row count for a backup card, read without transferring any rows. */
@@ -7165,7 +7670,9 @@ export async function upsertBackupRows(
   const BATCH_SIZE = 500;
   let done = 0;
   for (let at = 0; at < rows.length; at += BATCH_SIZE) {
-    const batch = rows.slice(at, at + BATCH_SIZE);
+    const batch = rows
+      .slice(at, at + BATCH_SIZE)
+      .map((row) => stripRestoreReadOnlyColumns(table, row));
     try {
       const { error } = await withTimeout(supabase.from(table).upsert(batch));
       if (error) throw new Error(error.message);
@@ -7193,16 +7700,21 @@ export async function upsertBackupRows(
  * the backup (uuid and integer primary keys alike) and which Supabase's
  * "DELETE needs a filter" guard accepts. Callers download a safety backup
  * first, so this never runs without a way back.
+ *
+ * `center_settings` is a single pinned row whose DELETE is revoked (0005), so
+ * it is upserted instead of emptied first — same end state, one less failure.
  */
 export async function replaceBackupTable(
   table: BackupTableName,
   rows: Record<string, unknown>[],
   onProgress?: (done: number, total: number) => void,
 ): Promise<{ restored: number; failed: number }> {
-  const { error } = await withTimeout(
-    supabase.from(table).delete().not("id", "is", null),
-  );
-  if (error) throw new Error(error.message);
+  if (table !== "center_settings") {
+    const { error } = await withTimeout(
+      supabase.from(table).delete().not("id", "is", null),
+    );
+    if (error) throw new Error(error.message);
+  }
   return upsertBackupRows(table, rows, onProgress);
 }
 

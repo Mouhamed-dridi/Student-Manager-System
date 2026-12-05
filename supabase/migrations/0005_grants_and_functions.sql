@@ -1,7 +1,7 @@
 -- ============================================================================
 -- 0005 — Grant hygiene + SECURITY DEFINER hardening (REQUIRES AUTH ROLLOUT)
 -- ============================================================================
--- Apply last, with 0002/0003/0004. Idempotent.
+-- Apply last, with 0002/0003/0004/0006. Idempotent.
 --
 -- Postgres has TWO independent gates and this file sets the outer one:
 --
@@ -30,11 +30,8 @@ revoke all on all routines in schema public from anon;
 grant select on public.center_settings to anon;
 grant select on public.settings to anon;
 
--- KNOWN LIMIT, accepted for now: those two grants also expose
--- `license_key`, `license_plan`, `license_status` and `license_expires_at` to an
--- unauthenticated caller. The licence is validated client-side anyway
--- (src/lib/license.ts + LicenseGate), so this is a design limit of the app, not
--- a regression introduced here. Moving the gate server-side is a separate task.
+-- The license columns are readable here (the lock screen needs the expiry), but
+-- 0005 + license-activation-migration.sql make them unwritable from the client.
 
 -- ------------------------------------------------- authenticated: RLS is the gate --
 
@@ -45,29 +42,145 @@ grant usage, select on all sequences in schema public to authenticated;
 
 -- ------------------------------------------------------- passwords on the wire --
 --
--- INTENTIONALLY LEFT COMMENTED OUT. Do not enable until the frontend auth
--- rollout in README.md STEP 2 has landed, because both of these still read the
--- password column with `select *`:
+-- Phase 2 removed the password column from every client SELECT. This makes the
+-- database refuse it too. The two SECURITY DEFINER login/account functions
+-- (`legacy_login()`, `list_accounts()`) still read it; `service_role` keeps its
+-- own grants. The Backup & Export page reads students/teachers through
+-- `backup_people()` (below), which returns the rows as JSON without `password`,
+-- so the backup keeps working.
 --
---   src/lib/api.ts -> listStudents() / listTeachers()   (consumed by LoginPage,
---   the operator people pages, backup/restore and the login flow itself)
---   src/pages/settings/backupFormat.ts                  (raw backup dump)
+-- A plain `revoke select (password) ...` would be a NO-OP: the blanket
+-- `grant select ... on all tables` above is table-level, and PostgreSQL ignores
+-- a column-level REVOKE while a table-level GRANT exists. So the table-level
+-- SELECT is dropped and re-granted column by column, minus `password`.
 --
---   revoke select (password) on public.students from authenticated;
---   revoke select (password) on public.teachers from authenticated;
+-- Consequence: `select *` on students/teachers now fails with 42501. The app
+-- never does that — it always builds an explicit column list (STUDENT_COLUMNS /
+-- TEACHER_COLUMNS in src/lib/api.ts) and re-reads inserts with `.select(<list>)`.
+-- A new column must be added to this grant by re-running this file.
 --
--- Once login is `supabase.auth.signInWithPassword`, those mappers no longer need
--- the column and the two statements above make PostgREST refuse it for every
--- client. Re-apply them after any `alter table ... add column` review, since a
--- future column-level grant can quietly re-widen the table.
+-- Drop this block if you ever need `select *` on the person tables again.
+do $$
+declare
+  t text;
+  v_cols text;
+begin
+  foreach t in array array['students', 'teachers'] loop
+    if exists (
+      select 1 from information_schema.columns
+       where table_schema = 'public' and table_name = t and column_name = 'password'
+    ) then
+      select string_agg(format('%I', c.column_name), ', ' order by c.ordinal_position)
+        into v_cols
+        from information_schema.columns c
+       where c.table_schema = 'public'
+         and c.table_name = t
+         and c.column_name <> 'password';
+
+      execute format('revoke select on public.%I from anon, authenticated', t);
+
+      if v_cols is not null then
+        execute format('grant select (%s) on public.%I to authenticated', v_cols, t);
+      end if;
+    end if;
+  end loop;
+end $$;
+
+-- ------------------------------------------- license columns are RPC-only --
+--
+-- The blanket `grant update on all tables` above would otherwise re-open the
+-- four license columns. Re-apply the lockdown from
+-- license-activation-migration.sql: drop the table-level INSERT/UPDATE and
+-- re-grant them column by column without the license columns, so only
+-- `activate_license_key()` (SECURITY DEFINER, owned by postgres) can stamp an
+-- expiry.
+--
+-- Column-level revokes are NOT used: PostgreSQL ignores a column REVOKE while a
+-- table-level GRANT exists, which is exactly the state this file creates a few
+-- lines above. That is why the grants are rebuilt per column.
+--
+-- Guarded: on a database that has not run center-settings-migration.sql yet the
+-- columns do not exist, and an unguarded statement would abort this file.
+do $$
+declare
+  v_cols text;
+begin
+  if (
+    select count(*)
+      from information_schema.columns
+     where table_schema = 'public'
+       and table_name = 'center_settings'
+       and column_name in (
+         'license_key', 'license_plan', 'license_status', 'license_expires_at'
+       )
+  ) = 4 then
+    select string_agg(format('%I', c.column_name), ', ' order by c.ordinal_position)
+      into v_cols
+      from information_schema.columns c
+     where c.table_schema = 'public'
+       and c.table_name = 'center_settings'
+       and c.column_name not in (
+         'license_key', 'license_plan', 'license_status', 'license_expires_at'
+       );
+
+    execute 'revoke insert, update, delete on public.center_settings from anon, authenticated';
+
+    if v_cols is not null then
+      execute format('grant insert (%s) on public.center_settings to authenticated', v_cols);
+      execute format('grant update (%s) on public.center_settings to authenticated', v_cols);
+    end if;
+  end if;
+
+  if to_regclass('public.center_settings') is not null then
+    execute 'revoke delete on public.center_settings from anon, authenticated';
+  end if;
+end $$;
+
+-- ------------------------------------------------------- function grants --
+--
+-- `revoke all on all routines ... from anon` above also removed EXECUTE from
+-- the boot/login functions. Re-grant exactly the ones each role needs. Every
+-- other function stays authenticated-only or service-role-only.
+--
+-- The login/account/license functions live in their own patches
+-- (`operators-auth-migration.sql`, `license-activation-migration.sql`), so they
+-- are granted only when present — otherwise this file would abort on a database
+-- that has not run them yet.
+grant execute on function public.reconcile_attendance_profiles() to authenticated;
+grant execute on function public.auth_role() to authenticated;
+grant execute on function public.current_student_id() to authenticated;
+grant execute on function public.current_teacher_id() to authenticated;
+
+do $$
+begin
+  if to_regprocedure('public.legacy_login(text, text)') is not null then
+    execute 'grant execute on function public.legacy_login(text, text) to anon, authenticated';
+  end if;
+  if to_regprocedure('public.activate_license_key(text)') is not null then
+    execute 'grant execute on function public.activate_license_key(text) to anon, authenticated';
+  end if;
+  if to_regprocedure('public.current_actor()') is not null then
+    execute 'grant execute on function public.current_actor() to authenticated';
+  end if;
+  if to_regprocedure('public.list_accounts(text)') is not null then
+    execute 'grant execute on function public.list_accounts(text) to authenticated';
+  end if;
+end $$;
+
+-- `legacy_login()` is the only anon-callable function that reads passwords. It
+-- returns nothing unless the supplied identifier+password match, but it should
+-- be dropped together with the legacy `password` columns once every account has
+-- a Supabase Auth user. `list_accounts()` is authenticated-only on purpose: it
+-- returns the whole account directory (names + emails) and must never be an
+-- anonymous endpoint.
 
 -- ------------------------------------------- reconcile_attendance_profiles() --
 
--- This is the only SECURITY DEFINER function in the schema and it was granted to
--- `anon` and `authenticated` with NO role check, so any holder of the
--- publishable key could rewrite program/training across the whole attendance
--- log. Re-defined with an operator/service-role guard; behaviour for the
--- "Sync Data" button (Settings > System) is unchanged.
+-- This is the only SECURITY DEFINER function in the schema that writes broadly.
+-- It was granted to `anon` and `authenticated` with NO role check, so any holder
+-- of the publishable key could rewrite program/training across the whole
+-- attendance log. Re-defined with an operator/service-role guard; behaviour for
+-- the "Sync Data" button (Settings > System) is unchanged.
 create or replace function public.reconcile_attendance_profiles()
 returns table (
   scanned bigint,
@@ -88,7 +201,7 @@ begin
   if not (
     private.is_operator()
     or (select auth.role()) = 'service_role'
-    or current_user in ('postgres', 'supabase_admin', 'service_role')
+    or session_user in ('postgres', 'supabase_admin', 'service_role')
   ) then
     raise exception 'reconcile_attendance_profiles: operator role required'
       using errcode = '42501';
@@ -128,6 +241,41 @@ $$;
 revoke execute on function public.reconcile_attendance_profiles() from public, anon;
 grant execute on function public.reconcile_attendance_profiles() to authenticated;
 
+-- --------------------------------------------------------------- backup_people() --
+-- The Backup & Export page reads every table with `select *`, but `0005`
+-- revokes SELECT on the legacy `password` column, so `students`/`teachers` need
+-- a password-free read. This returns the same rows as JSON with `password`
+-- removed. Operator-only: it bypasses RLS and would otherwise be a directory
+-- dump for any signed-in user.
+create or replace function public.backup_people(p_kind text)
+returns setof jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not (
+    private.is_operator()
+    or (select auth.role()) = 'service_role'
+    or session_user in ('postgres', 'supabase_admin', 'service_role')
+  ) then
+    raise exception 'backup_people: operator role required' using errcode = '42501';
+  end if;
+
+  if p_kind = 'students' then
+    return query select to_jsonb(s) - 'password' from public.students s;
+  elsif p_kind = 'teachers' then
+    return query select to_jsonb(t) - 'password' from public.teachers t;
+  end if;
+
+  raise exception 'backup_people: unknown kind %', p_kind using errcode = '22023';
+end;
+$$;
+
+revoke execute on function public.backup_people(text) from public, anon;
+grant execute on function public.backup_people(text) to authenticated;
+
 -- ============================================================================
 -- Views
 -- ============================================================================
@@ -140,4 +288,28 @@ grant execute on function public.reconcile_attendance_profiles() to authenticate
 -- 0001's drift guard only looks at tables (`relkind = 'r'`); extend it to
 -- `relkind = 'v'` and check `reloptions` for `security_invoker=true` before
 -- shipping a view.
+-- ============================================================================
+
+-- ============================================================================
+-- Verification (run after applying)
+-- ============================================================================
+-- 1. Unauthenticated table reads must fail or return zero rows:
+--      curl -s -o /dev/null -w '%{http_code}' "$URL/rest/v1/students?select=id" -H "apikey: $KEY"
+--    → 401/403
+--
+-- 2. The password column must be refused even to a signed-in user:
+--      curl -s "$URL/rest/v1/students?select=password" -H "apikey: $KEY" -H "Authorization: Bearer <user jwt>"
+--    → 42501 "permission denied for table students" (the column is not granted)
+--    and `select=id,full_name` must still return rows.
+--
+-- 3. A direct license write must fail:
+--      curl -s -X PATCH "$URL/rest/v1/center_settings?id=eq.1" \
+--        -H "apikey: $KEY" -H "Authorization: Bearer <user jwt>" \
+--        -H 'Content-Type: application/json' \
+--        -d '{"license_expires_at":"2099-01-01T00:00:00Z"}'
+--    → 401/403
+--
+-- 4. Boot reads still work while signed out:
+--      curl -s "$URL/rest/v1/center_settings?select=system_name,logo_url&id=eq.1" -H "apikey: $KEY"
+--    → 200 with the row
 -- ============================================================================
