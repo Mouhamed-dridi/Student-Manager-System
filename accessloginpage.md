@@ -12,7 +12,7 @@ There is ONE login page for all three roles: `/login` → http://localhost:5173/
 
 ## How the login resolves
 
-There is no built-in operator account any more: `admin` / `admin123` was removed from the client, and no default teacher/student password (`tch123` / `std123`) exists either.
+There is no built-in operator account in a production build: `admin` / `admin123` was removed from the client, and no default teacher/student password (`tch123` / `std123`) exists either. **Development only:** `npm run dev` still accepts `admin` / `admin123` — that shortcut is gated on `import.meta.env.DEV` and is compiled out of `npm run build`.
 
 1. **Auth mode** (`VITE_AUTH_MODE=auth` in `.env.local`): the form takes the account **email** + password, signs in through Supabase Auth, and `current_actor()` decides which portal opens. "Forgot password?" sends a reset link.
 2. **Legacy mode** (default): the `legacy_login()` RPC checks, in order, **teachers** by email then by full name, then **students** by email then by full name — case-insensitive, ambiguity reported. Blocked accounts are refused after the password matches.

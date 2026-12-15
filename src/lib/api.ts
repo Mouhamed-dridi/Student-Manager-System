@@ -1,9 +1,5 @@
 import { supabase } from "@/lib/supabase";
-import {
-  isAuthMode,
-  isMissingSchemaError,
-  MISSING_AUTH_SCHEMA_MESSAGE,
-} from "@/lib/auth";
+import { isAuthMode, isMissingSchemaError } from "@/lib/auth";
 import { getRole } from "@/lib/session";
 import { INVALID_LICENSE_KEY_MESSAGE } from "@/lib/license";
 import { setTheme } from "@/lib/theme";
@@ -1177,6 +1173,92 @@ export interface LegacyLoginResult {
   ambiguous: boolean;
 }
 
+interface LegacyLoginRow {
+  id: string;
+  full_name: string | null;
+  email: string | null;
+  blocked: boolean | null;
+  is_deleted: boolean | null;
+}
+
+/**
+ * Direct-table fallback for databases that have not run
+ * `supabase/operators-auth-migration.sql` yet (no `legacy_login()` RPC).
+ * Mirrors the RPC rules — teacher before student, email before display name,
+ * case-insensitive, ambiguity reported — while still only asking PostgREST for
+ * rows whose password matches, so no password dump is downloaded.
+ */
+async function legacyLoginFromTables(
+  identifier: string,
+  password: string,
+): Promise<LegacyLoginResult | null> {
+  const ident = identifier.trim().toLowerCase();
+  if (!ident || !password) return null;
+
+  const [teachersResult, studentsResult] = await Promise.all([
+    withTimeout(
+      supabase
+        .from("teachers")
+        .select("id, full_name, email, blocked, is_deleted")
+        .eq("password", password),
+    ),
+    withTimeout(
+      supabase
+        .from("students")
+        .select("id, full_name, email, blocked, is_deleted")
+        .eq("password", password),
+    ),
+  ]);
+  if (teachersResult.error) throw new Error(teachersResult.error.message);
+  if (studentsResult.error) throw new Error(studentsResult.error.message);
+
+  const teachers = ((teachersResult.data ?? []) as LegacyLoginRow[]).filter(
+    (row) => row.is_deleted !== true,
+  );
+  const students = ((studentsResult.data ?? []) as LegacyLoginRow[]).filter(
+    (row) => row.is_deleted !== true,
+  );
+
+  const match = (
+    kind: "teacher" | "student",
+    row: LegacyLoginRow,
+    ambiguous = false,
+  ): LegacyLoginResult => ({
+    role: kind,
+    personId: row.id,
+    fullName: row.full_name ?? "",
+    blocked: row.blocked === true,
+    ambiguous,
+  });
+
+  const byEmail = (rows: LegacyLoginRow[]) =>
+    rows.find(
+      (row) => (row.email ?? "").trim().toLowerCase() === ident,
+    );
+  const byName = (rows: LegacyLoginRow[]) =>
+    rows.filter(
+      (row) => (row.full_name ?? "").trim().toLowerCase() === ident,
+    );
+
+  const teacherEmail = byEmail(teachers);
+  if (teacherEmail) return match("teacher", teacherEmail);
+
+  const teacherNames = byName(teachers);
+  if (teacherNames.length > 0) {
+    return match("teacher", teacherNames[0], teacherNames.length > 1);
+  }
+
+  const studentEmail = byEmail(students);
+  if (studentEmail) return match("student", studentEmail);
+
+  const studentNames = byName(students);
+  if (studentNames.length > 0) {
+    return match("student", studentNames[0], studentNames.length > 1);
+  }
+
+  return null;
+}
+
 /**
  * Server-side password check for the legacy (cookie) login. Replaces the old
  * `listTeachers()` + `listStudents()` download so passwords never reach the
@@ -1194,7 +1276,7 @@ export async function legacyLogin(
   );
   if (error) {
     if (isMissingSchemaError(error)) {
-      throw new Error(MISSING_AUTH_SCHEMA_MESSAGE);
+      return legacyLoginFromTables(identifier, password);
     }
     throw new Error(error.message);
   }
